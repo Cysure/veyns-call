@@ -215,6 +215,17 @@ export async function startNode(options) {
     if (handler) await handler(ch, msg);
   }
 
+  /**
+   * One palm, one identity: a person cannot add a second key bound to a palm already in
+   * the contact list, or to my own palm. Stops one human (or one stolen palm session)
+   * from fanning out into many "different" people.
+   */
+  function checkOnePalmOneIdentity(card) {
+    if (card.human === store.human) throw new Error('that identity is bound to your own palm');
+    const clash = Object.entries(store.contacts).find(([id, c]) => c.card.human === card.human && id !== identityId(card.sigPub));
+    if (clash) throw new Error(`that palm already belongs to your contact ${clash[1].card.name}`);
+  }
+
   async function acceptRedeem(ch, msg) {
     clearTimeout(ch.strangerTimer);
     const mac = Buffer.from(unb64(msg.mac || ''));
@@ -229,6 +240,7 @@ export async function startNode(options) {
     }
     try {
       await verifyCard(ch.peerCard, verifier);
+      checkOnePalmOneIdentity(ch.peerCard);
     } catch (error) {
       event('blocked', `Refused an invite redemption: ${error.message}`);
       return ch.close('bad card');
@@ -249,6 +261,7 @@ export async function startNode(options) {
     const r = store.redeeming;
     try {
       const card = await verifyCard(ch.peerCard, verifier);
+      checkOnePalmOneIdentity(ch.peerCard);
       const inv = msg.invite || {};
       if (inv.inviteId !== r.inviteId || inv.inviter !== ch.peerId) throw new Error('the invite does not match');
       // The inviter's own palm proof: a human, the one on this card, issued this invite.

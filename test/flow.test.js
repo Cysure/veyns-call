@@ -71,13 +71,14 @@ function wsOf(node) {
   return new Promise(resolve => ws.on('open', () => resolve(ws)));
 }
 
+const common = () => ({ issuer: sim.issuer, clientId: sim.clientId, backendSecret: sim.secret, simulated: true, bootstrap: testnet.bootstrap });
+
 before(async () => {
   testnet = await createTestnet(3);
   sim = await startSimIssuer({ port: ports.sim, dataDir: path.join(tmp, 'sim') });
-  const common = { issuer: sim.issuer, clientId: sim.clientId, backendSecret: sim.secret, simulated: true, bootstrap: testnet.bootstrap };
-  alice = await startNode({ ...common, name: 'alice', port: ports.alice, dataDir: path.join(tmp, 'alice') });
-  bob = await startNode({ ...common, name: 'bob', port: ports.bob, dataDir: path.join(tmp, 'bob') });
-  mallory = await startNode({ ...common, name: 'mallory', port: ports.mallory, dataDir: path.join(tmp, 'mallory') });
+  alice = await startNode({ ...common(), name: 'alice', port: ports.alice, dataDir: path.join(tmp, 'alice') });
+  bob = await startNode({ ...common(), name: 'bob', port: ports.bob, dataDir: path.join(tmp, 'bob') });
+  mallory = await startNode({ ...common(), name: 'mallory', port: ports.mallory, dataDir: path.join(tmp, 'mallory') });
   await onboard(alice, 'Alice');
   await onboard(bob, 'Bob');
   await onboard(mallory, 'Mallory');
@@ -101,6 +102,39 @@ test('a palm-signed invite connects two people, and works once', async () => {
   const used = alice.view().invites.find(i => i.status === 'used');
   assert.equal(used.usedBy, 'Bob');
   assert.equal(used.code, null, 'a used invite no longer shows its code');
+});
+
+test('an invite only works for someone with a palm-bound identity', async () => {
+  const fresh = await startNode({ ...common(), name: 'nopalm', port: 17104, dataDir: path.join(tmp, 'nopalm') });
+  try {
+    await assert.rejects(api(fresh, '/api/invites/redeem', { code: 'vc1.' + Buffer.alloc(32, 1).toString('base64url') }), /Create your identity first/);
+    await assert.rejects(api(fresh, '/api/onboard/create', { name: 'X', avatar: 'data:image/png;base64,AA' }), /Sign in with your palm first/);
+  } finally {
+    await fresh.close();
+  }
+});
+
+test('one palm, one identity: a second identity on Bob\'s palm is refused', async () => {
+  const twin = await startNode({ ...common(), name: 'twin', port: 17105, dataDir: path.join(tmp, 'twin') });
+  try {
+    // Sign in with Bob's palm, make a new key, bind it with Bob's palm.
+    const { nonce } = await api(twin, '/api/onboard/start', {});
+    const { token } = await (await fetch(`${sim.issuer}/signin`, { method: 'POST', body: JSON.stringify({ client: sim.clientId, nonce, sub: bob.view().human }) })).json();
+    await api(twin, '/api/onboard/signin', { token });
+    await api(twin, '/api/onboard/create', { name: 'Bob 2', avatar: 'data:image/png;base64,AA' });
+    await palm(twin, 'enroll');
+    await until(() => twin.view().stage === 'ready', 'twin identity');
+
+    await api(alice, '/api/invites', {});
+    await palm(alice, 'invite');
+    const code = await until(() => alice.view().invites.find(i => i.status === 'open')?.code, 'invite code');
+    await api(twin, '/api/invites/redeem', { code });
+    await until(() => alice.view().events.find(e => /already belongs to your contact Bob/.test(e.text)), 'refusal');
+    assert.equal(twin.view().contacts.length, 0);
+    assert.equal(alice.view().contacts.filter(c => c.name.startsWith('Bob')).length, 1);
+  } finally {
+    await twin.close();
+  }
 });
 
 test('a guessed invite code connects nobody', async () => {
