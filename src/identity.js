@@ -15,26 +15,31 @@ export const avatarHash = avatar => sha256(Buffer.from(avatar, 'utf8')).toString
  * Everything sent to Veyns is opaque: the palm service learns that someone bound a
  * key, never their name or picture (those are hashed into `profile`).
  */
-export function enrollAction({ name, sigPub, avatar, createdAt }) {
+export function enrollAction({ name, handle, sigPub, avatar, createdAt }) {
   return {
     statement: `Bind my palm to Veyns Call identity ${fingerprint(sigPub)}`,
-    details: { app: 'veyns-call', kind: 'enroll', identity: identityId(sigPub), profile: profileHash({ name, avatar }), createdAt },
+    details: { app: 'veyns-call', kind: 'enroll', identity: identityId(sigPub), profile: profileHash({ name, handle, avatar }), createdAt },
   };
 }
 
-export const profileHash = ({ name, avatar }) => sha256(Buffer.from(`${name}\n${avatarHash(avatar)}`, 'utf8')).toString('hex');
+export const profileHash = ({ name, handle, avatar }) => sha256(Buffer.from(`${name}\n${handle}\n${avatarHash(avatar)}`, 'utf8')).toString('hex');
 
-export function checkProfile({ name, avatar }) {
+/** Usernames: what people search for. Lowercase letters, digits and underscore. */
+export const HANDLE = /^[a-z0-9_]{3,20}$/;
+export const normalizeHandle = h => String(h ?? '').trim().replace(/^@/, '').toLowerCase();
+
+export function checkProfile({ name, handle, avatar }) {
+  if (!HANDLE.test(handle ?? '')) return 'Username must be 3 to 20 letters, digits or _.';
   if (typeof name !== 'string' || !name.trim() || name.trim().length > 40) return 'Name must be 1 to 40 characters.';
   if (typeof avatar !== 'string' || !/^data:image\/(png|jpeg|webp|svg\+xml);base64,/.test(avatar)) return 'Avatar must be an image.';
   if (avatar.length > MAX_AVATAR) return 'Avatar is too large.';
   return null;
 }
 
-const body = card => ({ v: card.v, name: card.name, avatar: card.avatar, sigPub: card.sigPub, human: card.human, issuer: card.issuer, createdAt: card.createdAt, palm: card.palm });
+const body = card => ({ v: card.v, name: card.name, handle: card.handle, avatar: card.avatar, sigPub: card.sigPub, human: card.human, issuer: card.issuer, createdAt: card.createdAt, palm: card.palm });
 
-export function makeCard({ keys, name, avatar, human, issuer, createdAt, palm }) {
-  const card = { v: 1, name, avatar, sigPub: keys.sigPub, human, issuer, createdAt, palm };
+export function makeCard({ keys, name, handle, avatar, human, issuer, createdAt, palm }) {
+  const card = { v: 1, name, handle, avatar, sigPub: keys.sigPub, human, issuer, createdAt, palm };
   return { ...card, sig: sign(keys.sigSec, 'card', body(card)) };
 }
 
@@ -57,6 +62,7 @@ export async function verifyCard(card, verifier) {
 export const cardView = card => card && ({
   id: identityId(card.sigPub),
   name: card.name,
+  handle: card.handle,
   avatar: card.avatar,
   fingerprint: fingerprint(card.sigPub),
   human: card.human,

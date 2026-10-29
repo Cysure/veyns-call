@@ -62,10 +62,27 @@ function renderHome() {
   $('contacts').innerHTML = contacts.map(c => `
     <li class="contact ${c.online ? 'online' : ''}">
       <img class="avatar sm" src="${esc(c.avatar)}" alt="">
-      <div class="who"><b>${esc(c.name)}</b><span class="mono"><span class="dot"></span>${c.online ? 'online' : 'offline'} · ${esc(c.fingerprint.slice(0, 9))}</span></div>
+      <div class="who"><b>${esc(c.name)} <span class="mute">@${esc(c.handle || '')}</span></b><span class="mono"><span class="dot"></span>${c.online ? 'online' : 'offline'} · ✓ palm · ${esc(c.fingerprint.slice(0, 9))}</span></div>
       <button class="btn ghost icon" data-call="${esc(c.id)}" data-video="0" ${c.online ? '' : 'disabled'} title="Voice call" aria-label="Voice call ${esc(c.name)}">📞</button>
       <button class="btn primary icon" data-call="${esc(c.id)}" data-video="1" ${c.online ? '' : 'disabled'} title="Video call" aria-label="Video call ${esc(c.name)}">🎥</button>
     </li>`).join('');
+
+  const person = (p, actions) => `
+    <li class="contact ${p.reachable ? 'online' : ''}">
+      <img class="avatar sm" src="${esc(p.avatar)}" alt="">
+      <div class="who"><b>${esc(p.name)} <span class="mute">@${esc(p.handle)}</span></b><span class="mono">${esc(p.fingerprint)}</span></div>
+      ${actions}
+    </li>`;
+  const search = state.searches[0];
+  $('results').innerHTML = !search ? '' : search.results.length
+    ? search.results.map(r => person(r, r.contact ? '<span class="badge ok">Contact</span>'
+      : r.requested === 'sent' ? '<span class="mute small">Request sent</span>'
+      : r.requested === 'scanning' ? '<span class="mute small">Waiting for your palm…</span>'
+      : `<button class="btn small primary" data-connect="${esc(r.id)}" ${r.reachable ? '' : 'disabled'}>Connect with palm</button>`)).join('')
+    : `<li class="mute small">${search.active ? `Looking for @${esc(search.handle)} on the network…` : `Nobody called @${esc(search.handle)} is online right now.`}</li>`;
+  $('requests-wrap').hidden = !state.requests.length;
+  $('requests').innerHTML = state.requests.map(r => person(r,
+    `<button class="btn small primary" data-accept="${esc(r.id)}">Accept with palm</button><button class="btn small ghost" data-ignore="${esc(r.id)}">Ignore</button>`)).join('');
 
   $('invites').innerHTML = invites.filter(i => i.status !== 'expired').map(i => `
     <li class="invite-item">
@@ -78,7 +95,7 @@ function renderHome() {
   $('events').innerHTML = events.map(e => `<li class="${e.kind === 'blocked' ? 'blocked' : ''}"><time>${time(e.at)}</time><span class="k-${e.kind}"></span><span>${esc(e.text)}</span></li>`).join('');
 }
 
-const PURPOSE = { enroll: 'Bind your palm', invite: 'Sign the invite', call: 'Place the call', answer: 'Answer the call', presence: 'Prove it is still you' };
+const PURPOSE = { enroll: 'Bind your palm', invite: 'Sign the invite', call: 'Place the call', answer: 'Answer the call', presence: 'Prove it is still you', connect: 'Connect with someone' };
 
 function renderScan() {
   const s = state.scans.find(x => ['requesting', 'pending'].includes(x.status));
@@ -339,7 +356,8 @@ $('create-form').addEventListener('submit', async e => {
   try {
     if (!secretSeed) throw new Error('Draw your secret avatar first.');
     $('pad').style.pointerEvents = 'none'; // the seed is fixed from here on
-    await api('/api/onboard/create', { name: new FormData(e.target).get('name'), avatar, secretAvatar: bytesToB64url(secretSeed) });
+    const form = new FormData(e.target);
+    await api('/api/onboard/create', { name: form.get('name'), handle: form.get('handle'), avatar, secretAvatar: bytesToB64url(secretSeed) });
   } catch (error) {
     $('create-error').textContent = error.message;
   }
@@ -355,6 +373,17 @@ $('redeem-form').addEventListener('submit', guard('invite-error', async e => {
   e.preventDefault();
   await api('/api/invites/redeem', { code: new FormData(e.target).get('code') });
   e.target.reset();
+}));
+$('search-form').addEventListener('submit', guard('find-error', async e => {
+  e.preventDefault();
+  render(await api('/api/people/search', { handle: new FormData(e.target).get('handle') }));
+}));
+document.addEventListener('click', guard('find-error', async e => {
+  const t = e.target.closest('[data-connect],[data-accept],[data-ignore]');
+  if (!t) return;
+  if (t.dataset.connect) await api('/api/people/request', { id: t.dataset.connect });
+  if (t.dataset.accept) await api('/api/people/accept', { id: t.dataset.accept });
+  if (t.dataset.ignore) await api('/api/people/ignore', { id: t.dataset.ignore });
 }));
 $('redeem-cancel').addEventListener('click', () => api('/api/invites/cancel-redeem', {}));
 

@@ -30,7 +30,13 @@ export const answerAction = offer => ({
   details: { app: 'veyns-call', kind: 'answer', ref: digest('answer', offer) },
 });
 
-export const presenceAction = ({ callId, nonce, from, to }) => ({
+/** Connecting by username: the requester and the accepter each scan their palm. */
+export const connectAction = (step, { from, to, nonce }) => ({
+  statement: step === 'request' ? 'Ask to connect with someone on Veyns Call' : 'Accept a new contact on Veyns Call',
+  details: { app: 'veyns-call', kind: `connect-${step}`, ref: digest(`connect-${step}`, { from, to, nonce }) },
+});
+
+export const presenceAction =({ callId, nonce, from, to }) => ({
   statement: 'Confirm I am still the person on this Veyns Call',
   details: { app: 'veyns-call', kind: 'presence', ref: digest('presence', { callId, nonce, from, to }) },
 });

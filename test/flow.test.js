@@ -48,7 +48,7 @@ async function onboard(node, label) {
   const { token } = await (await fetch(`${sim.issuer}/signin`, { method: 'POST', body: JSON.stringify({ client: sim.clientId, nonce, label }) })).json();
   await api(node, '/api/onboard/signin', { token });
   const avatar = 'data:image/svg+xml;base64,' + Buffer.from(`<svg xmlns="http://www.w3.org/2000/svg"><text>${label}</text></svg>`).toString('base64');
-  await api(node, '/api/onboard/create', { name: label, avatar, secretAvatar: secret() });
+  await api(node, '/api/onboard/create', { name: label, handle: label.toLowerCase(), avatar, secretAvatar: secret() });
   await palm(node, 'enroll');
   await until(() => node.view().stage === 'ready', `${label} identity`);
 }
@@ -107,7 +107,7 @@ test('the secret avatar is required, and stays on the device', async () => {
     const { nonce } = await api(fresh, '/api/onboard/start', {});
     const { token } = await (await fetch(`${sim.issuer}/signin`, { method: 'POST', body: JSON.stringify({ client: sim.clientId, nonce, label: 'NoSecret' }) })).json();
     await api(fresh, '/api/onboard/signin', { token });
-    await assert.rejects(api(fresh, '/api/onboard/create', { name: 'N', avatar: 'data:image/png;base64,AA' }), /Draw your secret avatar first/);
+    await assert.rejects(api(fresh, '/api/onboard/create', { name: 'N', handle: 'nosecret', avatar: 'data:image/png;base64,AA' }), /Draw your secret avatar first/);
   } finally {
     await fresh.close();
   }
@@ -144,7 +144,7 @@ test('one palm, one identity: a second identity on Bob\'s palm is refused', asyn
     const { nonce } = await api(twin, '/api/onboard/start', {});
     const { token } = await (await fetch(`${sim.issuer}/signin`, { method: 'POST', body: JSON.stringify({ client: sim.clientId, nonce, sub: bob.view().human }) })).json();
     await api(twin, '/api/onboard/signin', { token });
-    await api(twin, '/api/onboard/create', { name: 'Bob 2', avatar: 'data:image/png;base64,AA', secretAvatar: secret() });
+    await api(twin, '/api/onboard/create', { name: 'Bob 2', handle: 'bob_two', avatar: 'data:image/png;base64,AA', secretAvatar: secret() });
     await palm(twin, 'enroll');
     await until(() => twin.view().stage === 'ready', 'twin identity');
 
@@ -160,10 +160,51 @@ test('one palm, one identity: a second identity on Bob\'s palm is refused', asyn
   }
 });
 
+test('find someone by username, connect with both palms, then call', async () => {
+  // Mallory and Bob are strangers. Mallory searches @bob.
+  await api(mallory, '/api/people/search', { handle: '@Bob' });
+  const found = await until(() => mallory.view().searches.find(s => s.handle === 'bob')?.results.find(r => r.reachable), 'search result');
+  assert.equal(found.name, 'Bob');
+  assert.equal(found.fingerprint, bob.view().me.fingerprint);
+
+  // Not a contact yet: calling is refused.
+  await assert.rejects(api(mallory, '/api/calls', { to: found.id, video: false }), /Not one of your contacts/);
+
+  await api(mallory, '/api/people/request', { id: found.id });
+  await palm(mallory, 'connect');
+  const req = await until(() => bob.view().requests.find(r => r.handle === 'mallory'), 'request reaches bob');
+  assert.equal(bob.view().contacts.some(c => c.handle === 'mallory'), false, 'a request alone connects nobody');
+
+  await api(bob, '/api/people/accept', { id: req.id });
+  await palm(bob, 'connect');
+  await until(() => mallory.view().contacts.find(c => c.handle === 'bob' && c.online), 'mallory has bob');
+  await until(() => bob.view().contacts.find(c => c.handle === 'mallory' && c.online), 'bob has mallory');
+
+  await api(mallory, '/api/calls', { to: found.id, video: false });
+  await palm(mallory, 'call');
+  const incoming = await until(() => bob.view().call?.state === 'incoming' && bob.view().call, 'ringing');
+  await api(bob, '/api/calls/answer', { id: incoming.id });
+  await palm(bob, 'answer');
+  await until(() => mallory.view().call?.state === 'live' && bob.view().call?.state === 'live', 'live');
+  await api(bob, '/api/calls/hangup', { id: incoming.id });
+  await until(() => !mallory.view().call && !bob.view().call, 'both idle again');
+});
+
+test('a forged connection request is refused', async () => {
+  // Alice and Mallory are strangers. Alice sends a request with a replayed palm proof.
+  await api(alice, '/api/people/search', { handle: 'mallory' });
+  const m = await until(() => alice.view().searches.find(s => s.handle === 'mallory')?.results.find(r => r.reachable), 'alice finds mallory');
+  const before = mallory.view().events.filter(e => e.kind === 'blocked').length;
+  alice.sendRaw(m.id, { t: 'request', nonce: 'n-forged', palm: alice.store.card.palm });
+  await until(() => mallory.view().events.filter(e => e.kind === 'blocked').length > before, 'refused');
+  assert.equal(mallory.view().requests.length, 0);
+});
+
 test('a guessed invite code connects nobody', async () => {
+  const contactsBefore = mallory.view().contacts.length;
   await api(mallory, '/api/invites/redeem', { code: 'vc1.' + Buffer.alloc(32, 7).toString('base64url') });
   await new Promise(r => setTimeout(r, 1500));
-  assert.equal(mallory.view().contacts.length, 0);
+  assert.equal(mallory.view().contacts.length, contactsBefore);
   await api(mallory, '/api/invites/cancel-redeem', {});
 });
 

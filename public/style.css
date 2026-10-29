@@ -86,7 +86,8 @@ label { display: block; font-size: 13px; color: var(--mute); }
 .home { display: grid; grid-template-columns: repeat(12, 1fr); gap: 16px; max-width: 1200px; margin: 0 auto; }
 .me { grid-column: span 12; display: flex; align-items: center; gap: 18px; }
 .contacts { grid-column: span 7; }
-.invite { grid-column: span 5; display: grid; gap: 12px; align-content: start; }
+.find { grid-column: span 5; display: grid; gap: 12px; align-content: start; }
+.invite { grid-column: span 12; display: grid; gap: 12px; align-content: start; }
 .log { grid-column: span 12; }
 .badge { display: inline-block; margin-top: 6px; font-size: 12px; border-radius: 99px; padding: 3px 10px; }
 .badge.ok { background: #3ddc9718; color: var(--ok); }
@@ -138,7 +139,7 @@ label { display: block; font-size: 13px; color: var(--mute); }
 
 @media (max-width: 860px) {
   .create { grid-template-columns: 1fr; justify-items: center; }
-  .contacts, .invite { grid-column: span 12; }
+  .contacts, .invite, .find { grid-column: span 12; }
   .events li { grid-template-columns: 58px 16px 1fr; }
 }
 @media (max-width: 480px) {

@@ -18,8 +18,10 @@ const ALLOWED = [
   /^Start a call on Veyns Call$/,
   /^Answer a call on Veyns Call$/,
   /^Confirm I am still the person on this Veyns Call$/,
+  /^Ask to connect with someone on Veyns Call$/,
+  /^Accept a new contact on Veyns Call$/,
 ];
-const KINDS = new Set(['enroll', 'invite', 'call', 'answer', 'presence']);
+const KINDS = new Set(['enroll', 'invite', 'call', 'answer', 'presence', 'connect-request', 'connect-accept']);
 
 function checkAction(statement, details) {
   if (typeof statement !== 'string' || !ALLOWED.some(re => re.test(statement))) throw new HttpError(400, 'Not a Veyns Call action.');

@@ -58,7 +58,10 @@
                 <label class="btn ghost small">Photo<input type="file" id="avatar-file" accept="image/*" hidden></label>
               </div>
             </div>
-            <label class="grow">Name<input name="name" maxlength="40" required autocomplete="nickname" placeholder="How contacts see you"></label>
+            <div class="grow stack">
+              <label>Name<input name="name" maxlength="40" required autocomplete="nickname" placeholder="How contacts see you"></label>
+              <label>Username<input name="handle" maxlength="21" required pattern="@?[A-Za-z0-9_]{3,20}" autocomplete="username" spellcheck="false" placeholder="@yourname · how people find you"></label>
+            </div>
           </div>
           <p class="eyebrow">3 · Your palm</p>
           <p class="mute">Your device makes a post-quantum key (ML-DSA-65) from fresh randomness plus your secret avatar's seed, and your palm binds it to you. Nobody can make another identity with your palm.</p>
@@ -87,6 +90,21 @@
           <div class="card-head"><h3>Contacts</h3><span class="mute" id="contacts-count"></span></div>
           <ul id="contacts" class="list"></ul>
           <p class="empty" id="contacts-empty">No contacts yet. Invite someone, or join with their invite code.</p>
+        </section>
+
+        <section class="card find">
+          <div class="card-head"><h3>Find people</h3></div>
+          <form id="search-form" class="redeem">
+            <label>Search by username<input name="handle" placeholder="@username" autocomplete="off" spellcheck="false"></label>
+            <button class="btn primary" type="submit">Search</button>
+          </form>
+          <ul id="results" class="list"></ul>
+          <div id="requests-wrap" hidden>
+            <p class="eyebrow">Wants to connect</p>
+            <ul id="requests" class="list"></ul>
+          </div>
+          <p class="mute small">Connecting takes a palm scan from both of you. Only people with a palm-bound identity show up.</p>
+          <p class="err" id="find-error"></p>
         </section>
 
         <section class="card invite">

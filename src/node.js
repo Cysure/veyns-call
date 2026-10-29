@@ -9,8 +9,8 @@ import { Channel } from './channel.js';
 import { newIdentityKeys, identityId, fingerprint, sign, verify, sha256, randomId, b64, unb64 } from './pq.js';
 import { createPalmVerifier, createPalmRequester, humanOf, HttpError } from './palm.js';
 import { createRelayRequester } from './relay.js';
-import { enrollAction, makeCard, verifyCard, cardView, checkProfile } from './identity.js';
-import { inviteAction, callAction, answerAction, presenceAction, CALL_SCAN_SECONDS, PRESENCE_SECONDS } from './actions.js';
+import { enrollAction, makeCard, verifyCard, cardView, checkProfile, HANDLE, normalizeHandle } from './identity.js';
+import { inviteAction, callAction, answerAction, presenceAction, connectAction, CALL_SCAN_SECONDS, PRESENCE_SECONDS } from './actions.js';
 
 /**
  * One person's Veyns Call node. It holds their keys, talks to peers over Hyperswarm
@@ -159,6 +159,9 @@ export async function startNode(options) {
   function goOnline() {
     if (!store.card) return;
     join(topic('inbox', myId()), { server: true, client: false });
+    // Findable by username: anyone searching @handle meets this node, then sees the palm-bound card.
+    join(topic('user', store.card.handle), { server: true, client: false });
+    for (const id of Object.keys(store.accepted || {})) join(topic('inbox', id), { server: false, client: true });
     for (const id of Object.keys(store.contacts)) join(topic('inbox', id), { server: false, client: true });
     for (const inv of Object.values(store.invites)) {
       if (!inv.usedBy && inv.expiresAt > now() && inv.secret) join(topic('invite', inv.id), { server: true, client: false });
@@ -170,8 +173,13 @@ export async function startNode(options) {
     if (!store.card) return socket.destroy();
     const ch = new Channel(socket, { keys: store.keys, card: store.card });
     const topics = (info.topics || []).map(t => Buffer.from(t).toString('hex'));
-    ch.on('ready', () => onReady(ch, topics).catch(error => ch.close(error.message)));
-    ch.on('message', msg => onMessage(ch, msg).catch(error => log(`[${name}] message error: ${error.message}`)));
+    // Messages that arrive while the peer's card is still being verified wait for its role.
+    const queued = [];
+    const handle = msg => onMessage(ch, msg).catch(error => log(`[${name}] message error: ${error.message}`));
+    ch.on('ready', () => onReady(ch, topics)
+      .then(() => { for (const msg of queued.splice(0)) handle(msg); })
+      .catch(error => ch.close(error.message)));
+    ch.on('message', msg => (ch.role ? handle(msg) : queued.push(msg)));
     ch.on('media', chunk => onMedia(ch, chunk));
     ch.on('close', reason => onClosed(ch, reason));
   });
@@ -183,10 +191,130 @@ export async function startNode(options) {
       ch.send({ t: 'redeem', mac: b64(inviteMac(Buffer.from(unb64(r.secret)), ch.transcriptHash)) });
       return;
     }
-    if (store.contacts[ch.peerId]) return attach(ch);
-    // A stranger may only be someone redeeming one of my invites, and gets 10 s to prove it.
+    if (store.contacts[ch.peerId]) {
+      attach(ch);
+      // An acceptance they may not have received yet (they were offline when I accepted).
+      if (store.accepted?.[ch.peerId]) ch.send(store.accepted[ch.peerId].message);
+      return;
+    }
+    // Everyone else must at least hold a valid palm-bound card, or the connection ends here.
+    try {
+      await verifyCard(ch.peerCard, verifier);
+    } catch (error) {
+      return ch.close(`unverified card: ${error.message}`);
+    }
     ch.role = 'stranger';
-    ch.strangerTimer = setTimeout(() => ch.close('stranger without an invite'), 10_000);
+    strangers.set(ch.peerId, ch);
+    ch.strangerTimer = setTimeout(() => ch.close('idle stranger'), 180_000);
+    // Found while searching for a username.
+    for (const [handle, s] of searches) {
+      if (topics.includes(topic('user', handle).toString('hex')) && ch.peerCard.handle === handle && s.until > now()) {
+        s.results.set(ch.peerId, ch.peerCard);
+        push();
+      }
+    }
+    // An accept I owe this person, waiting for them to be reachable.
+  }
+
+  const strangers = new Map(); // verified, non-contact peers: peer id -> Channel
+  const searches = new Map();  // handle -> { until, results: Map(peer id -> card) }
+
+  function search(raw) {
+    const handle = normalizeHandle(raw);
+    if (!HANDLE.test(handle)) throw new HttpError(400, 'Usernames are 3 to 20 letters, digits or _.');
+    if (handle === store.card.handle) throw new HttpError(400, 'That is you.');
+    const old = searches.get(handle);
+    const s = { until: now() + 45, results: old?.results ?? new Map() };
+    searches.set(handle, s);
+    // Anyone already connected under that name counts too.
+    for (const [id, ch] of strangers) if (ch.peerCard.handle === handle) s.results.set(id, ch.peerCard);
+    for (const [id, c] of Object.entries(store.contacts)) if (c.card.handle === handle) s.results.set(id, c.card);
+    const t = topic('user', handle);
+    leave(t);
+    join(t, { server: false, client: true });
+    setTimeout(() => { if (searches.get(handle) === s) leave(t); push(); }, 45_000);
+    push();
+    return handle;
+  }
+
+  /** I ask someone I found to connect. My palm signs the request. */
+  function requestConnect(peerId) {
+    const ch = strangers.get(peerId);
+    if (store.contacts[peerId]) throw new HttpError(409, 'Already a contact.');
+    if (!ch) throw new HttpError(409, 'They are no longer reachable. Search again.');
+    checkOnePalmOneIdentity(ch.peerCard);
+    const nonce = randomId(12);
+    store.outgoing ??= {};
+    store.outgoing[peerId] = { card: ch.peerCard, nonce, at: now(), status: 'scanning' };
+    save();
+    scan('connect', connectAction('request', { from: myId(), to: peerId, nonce }), {
+      onApproved: palm => {
+        store.outgoing[peerId].status = 'sent';
+        save();
+        const live = strangers.get(peerId);
+        if (!live) return event('info', `${ch.peerCard.name} went offline before your request reached them.`);
+        live.send({ t: 'request', nonce, palm });
+        event('info', `Asked ${ch.peerCard.name} (@${ch.peerCard.handle}) to connect. Your palm signed the request.`);
+      },
+      onFailed: () => { delete store.outgoing[peerId]; save(); push(); },
+    });
+    push();
+  }
+
+  async function onRequest(ch, { nonce, palm }) {
+    try {
+      checkOnePalmOneIdentity(ch.peerCard);
+      if (typeof nonce !== 'string') throw new Error('malformed request');
+      await verifier.verifyPalm(palm, { ...connectAction('request', { from: ch.peerId, to: myId(), nonce }), human: ch.peerCard.human, maxAge: CALL_SCAN_SECONDS });
+    } catch (error) {
+      return event('blocked', `Refused a connection request from @${ch.peerCard.handle}: ${error.message}`);
+    }
+    store.requests ??= {};
+    store.requests[ch.peerId] = { card: ch.peerCard, nonce, at: now() };
+    save();
+    event('info', `${ch.peerCard.name} (@${ch.peerCard.handle}) wants to connect. Their palm signed the request.`);
+  }
+
+  /** I accept a request. My palm signs the acceptance; then we are contacts. */
+  function acceptConnect(peerId) {
+    const req = store.requests?.[peerId];
+    if (!req) throw new HttpError(404, 'No such request.');
+    checkOnePalmOneIdentity(req.card);
+    scan('connect', connectAction('accept', { from: peerId, to: myId(), nonce: req.nonce }), {
+      onApproved: palm => {
+        const message = { t: 'accept', nonce: req.nonce, palm };
+        delete store.requests[peerId];
+        store.contacts[peerId] = { card: req.card, addedAt: now(), via: 'username' };
+        // Keep the signed acceptance until they have it, in case they are offline right now.
+        store.accepted ??= {};
+        store.accepted[peerId] = { message, at: now() };
+        save();
+        join(topic('inbox', peerId), { server: false, client: true });
+        const ch = strangers.get(peerId);
+        if (ch) { ch.send(message); strangers.delete(peerId); clearTimeout(ch.strangerTimer); attach(ch); }
+        event('ok', `You and ${req.card.name} are connected. Both palms signed.`);
+      },
+    });
+    push();
+  }
+
+  async function onAccept(ch, { nonce, palm }) {
+    const out = store.outgoing?.[ch.peerId];
+    if (!out || out.nonce !== nonce) return;
+    try {
+      await verifier.verifyPalm(palm, { ...connectAction('accept', { from: myId(), to: ch.peerId, nonce }), human: ch.peerCard.human, maxAge: 7 * 24 * 3600 });
+    } catch (error) {
+      return event('blocked', `Refused an acceptance from @${ch.peerCard.handle}: ${error.message}`);
+    }
+    delete store.outgoing[ch.peerId];
+    store.contacts[ch.peerId] = { card: ch.peerCard, addedAt: now(), via: 'username' };
+    save();
+    strangers.delete(ch.peerId);
+    clearTimeout(ch.strangerTimer);
+    ch.send({ t: 'accepted', nonce });
+    attach(ch);
+    join(topic('inbox', ch.peerId), { server: false, client: true });
+    event('ok', `${ch.peerCard.name} accepted. You are connected; both palms signed.`);
   }
 
   function attach(ch) {
@@ -199,6 +327,7 @@ export async function startNode(options) {
 
   function onClosed(ch, reason) {
     clearTimeout(ch.strangerTimer);
+    if (strangers.get(ch.peerId) === ch) { strangers.delete(ch.peerId); push(); }
     if (channels.get(ch.peerId) !== ch) return;
     channels.delete(ch.peerId);
     if (call && call.peerId === ch.peerId && call.state !== 'ended') endCall('the connection dropped');
@@ -208,9 +337,20 @@ export async function startNode(options) {
   /* ---------------------------------------------------------- invites */
 
   async function onMessage(ch, msg) {
-    if (ch.role === 'stranger') return msg.t === 'redeem' ? acceptRedeem(ch, msg) : ch.close('not a contact');
+    if (ch.role === 'stranger') {
+      if (msg.t === 'redeem') return acceptRedeem(ch, msg);
+      if (msg.t === 'request') return onRequest(ch, msg);
+      if (msg.t === 'accept') return onAccept(ch, msg);
+      return;
+    }
     if (ch.role === 'redeemer') return msg.t === 'welcome' ? acceptWelcome(ch, msg) : ch.close('expected welcome');
     if (ch.role !== 'contact') return;
+    if (msg.t === 'accepted') {
+      // They have my signed acceptance; stop holding it.
+      if (store.accepted?.[ch.peerId]) { delete store.accepted[ch.peerId]; save(); }
+      return;
+    }
+    if (msg.t === 'accept') return; // a resend after we were already connected
     const handler = callHandlers[msg.t];
     if (handler) await handler(ch, msg);
   }
@@ -483,6 +623,15 @@ export async function startNode(options) {
         usedBy: i.usedBy ? contactName(i.usedBy) : null,
       })),
       redeeming: store.redeeming ? { since: store.redeeming.since } : null,
+      searches: [...searches].map(([handle, s]) => ({
+        handle, active: s.until > now(),
+        results: [...s.results].map(([id, card]) => ({
+          ...cardView(card), reachable: strangers.has(id), contact: Boolean(store.contacts[id]),
+          requested: store.outgoing?.[id]?.status ?? null,
+        })),
+      })).reverse(),
+      requests: Object.entries(store.requests || {}).map(([id, r]) => ({ ...cardView(r.card), at: r.at, reachable: strangers.has(id) })),
+      outgoing: Object.entries(store.outgoing || {}).map(([id, o]) => ({ ...cardView(o.card), at: o.at, status: o.status })),
       scans: [...scans.values()].map(s => ({ id: s.id, purpose: s.purpose, statement: s.statement, status: s.status, approvalUrl: s.approvalUrl, requestId: s.requestId, error: s.error })),
       call: call && {
         id: call.id, peer: cardView(store.contacts[call.peerId]?.card), direction: call.direction, state: call.state,
@@ -519,7 +668,7 @@ export async function startNode(options) {
     'POST /api/onboard/create': ({ body }) => {
       if (!store.human) throw new HttpError(400, 'Sign in with your palm first.');
       if (store.card) throw new HttpError(409, 'Your identity already exists.');
-      const profile = { name: String(body.name || '').trim(), avatar: body.avatar };
+      const profile = { name: String(body.name || '').trim(), handle: normalizeHandle(body.handle), avatar: body.avatar };
       const problem = checkProfile(profile);
       if (problem) throw new HttpError(400, problem);
       // The secret avatar: 32 bytes the person generated by drawing. It seeds their private
@@ -549,6 +698,11 @@ export async function startNode(options) {
       });
       return { scan: s.id };
     },
+
+    'POST /api/people/search': ({ body }) => { search(body.handle); return view(); },
+    'POST /api/people/request': ({ body }) => { requestConnect(body.id); return view(); },
+    'POST /api/people/accept': ({ body }) => { acceptConnect(body.id); return view(); },
+    'POST /api/people/ignore': ({ body }) => { if (store.requests?.[body.id]) { delete store.requests[body.id]; save(); } return view(); },
 
     'POST /api/invites': () => {
       if (!store.card) throw new HttpError(400, 'Create your identity first.');
@@ -663,7 +817,7 @@ export async function startNode(options) {
     view,
     store,
     /** Test hook: send a raw message to a contact, bypassing the node's own gates. */
-    sendRaw: (peerId, msg) => channels.get(peerId)?.send(msg),
+    sendRaw: (peerId, msg) => (channels.get(peerId) ?? strangers.get(peerId))?.send(msg),
     async close() {
       for (const ws of sockets) ws.terminate();
       wss.close();
