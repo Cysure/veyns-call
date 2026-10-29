@@ -1,9 +1,12 @@
 // Veyns Call UI. It only shows state and carries media; the local node enforces every gate.
+import { secretAvatarSvg, entropyPad, b64urlToBytes, bytesToB64url } from './secret-avatar.js';
 
 const $ = id => document.getElementById(id);
 let state = null;
 let ws = null;
 let avatar = null;
+let secretSeed = null;   // during setup: the seed being drawn
+let secretSvg = null;    // after setup: the person's secret avatar, rendered once
 
 async function api(path, body) {
   const res = await fetch(path, body === undefined ? {} : { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) });
@@ -41,6 +44,8 @@ function render(next) {
   $('view-create').hidden = state.stage !== 'create';
   $('view-home').hidden = state.stage !== 'ready';
   if (state.stage === 'create' && !avatar) shuffleAvatar();
+  if (state.stage === 'create') startPad();
+  if (state.secretAvatar && !secretSvg) secretSvg = secretAvatarSvg(b64urlToBytes(state.secretAvatar));
   if (state.stage === 'ready') renderHome();
   renderScan();
   renderCall(prevCall);
@@ -81,6 +86,10 @@ function renderScan() {
   $('scan-sheet').hidden = !s;
   if (failed) $('create-error').textContent = failed.error;
   if (!s) return;
+  // During setup the secret avatar exists only in this page; afterwards the node holds it.
+  const secret = secretSvg || (secretSeed && secretAvatarSvg(secretSeed));
+  $('scan-secret').hidden = $('scan-secret-note').hidden = !secret;
+  if (secret && $('scan-secret').dataset.svg !== secret) { $('scan-secret').innerHTML = secret; $('scan-secret').dataset.svg = secret; }
   $('scan-purpose').textContent = PURPOSE[s.purpose] || 'Palm scan';
   $('scan-statement').textContent = s.statement;
   $('scan-status').textContent = s.status === 'requesting' ? 'Sending the request to your scanner…' : 'Put your palm on your Veyns scanner.';
@@ -99,6 +108,7 @@ function renderCall(prev) {
   $('call').hidden = !c;
   if (!c) { media.stop(); return; }
   $('call-avatar').src = c.peer?.avatar || '';
+  if (secretSvg && !$('call-secret').innerHTML) $('call-secret').innerHTML = secretSvg;
   $('call-name').textContent = c.peer?.name || 'Unknown';
   $('call-fp').textContent = c.peer?.fingerprint || '';
   const live = c.state === 'live';
@@ -237,6 +247,36 @@ const media = (() => {
   return { start, stop, receive, resetRemote };
 })();
 
+/* ----------------------------------------------------- secret avatar */
+
+const NEED = 128; // pointer events; credited at 2 bits each, conservatively, for 256 bits
+let pad = null;
+
+function startPad() {
+  if (pad) return;
+  pad = entropyPad($('pad'), {
+    need: NEED,
+    onProgress(fraction, seed) {
+      secretSeed = fraction >= 1 ? seed : null;
+      $('pad-hint').hidden = fraction > 0;
+      $('entropy-bar').style.width = `${Math.round(fraction * 100)}%`;
+      $('entropy-text').textContent = fraction >= 1 ? '256 bits · ready' : `${Math.round(fraction * 256)} of 256 bits`;
+      // The picture keeps changing while you draw; it settles when the seed is complete.
+      $('secret-preview').innerHTML = seed ? secretAvatarSvg(seed) : '';
+      $('create-submit').disabled = !secretSeed;
+      $('create-submit').textContent = secretSeed ? 'Create key and scan palm' : 'Draw your secret avatar first';
+    },
+  });
+}
+$('pad-reset').addEventListener('click', () => pad?.reset());
+
+$('secret-toggle').addEventListener('click', () => {
+  const shown = $('secret-toggle').classList.toggle('shown');
+  // Only put the picture in the page while it is meant to be visible.
+  $('me-secret').innerHTML = shown && secretSvg ? secretSvg : '';
+  $('secret-toggle-text').textContent = shown ? 'Hide' : 'Show secret avatar';
+});
+
 /* ------------------------------------------------------------ avatar */
 
 /** A generated avatar: a gradient with vein-like curves, unique per shuffle. */
@@ -297,7 +337,9 @@ $('create-form').addEventListener('submit', async e => {
   e.preventDefault();
   $('create-error').textContent = '';
   try {
-    await api('/api/onboard/create', { name: new FormData(e.target).get('name'), avatar });
+    if (!secretSeed) throw new Error('Draw your secret avatar first.');
+    $('pad').style.pointerEvents = 'none'; // the seed is fixed from here on
+    await api('/api/onboard/create', { name: new FormData(e.target).get('name'), avatar, secretAvatar: bytesToB64url(secretSeed) });
   } catch (error) {
     $('create-error').textContent = error.message;
   }

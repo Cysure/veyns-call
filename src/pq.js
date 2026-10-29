@@ -30,8 +30,16 @@ export function canonicalJson(value) {
 const DOMAIN = 'VEYNS-CALL-V1';
 const signable = (context, payload) => Buffer.from(`${DOMAIN}/${context}\n${canonicalJson(payload)}`, 'utf8');
 
-export function newIdentityKeys() {
-  const sig = ml_dsa65.keygen(crypto.randomBytes(32));
+/**
+ * A new ML-DSA-65 identity. The 32-byte keygen seed always includes fresh CSPRNG
+ * output; `extraEntropy` (the person's secret-avatar seed) is mixed in through HKDF,
+ * so it can only add strength, never replace the system randomness.
+ */
+export function newIdentityKeys(extraEntropy = Buffer.alloc(0)) {
+  const ikm = Buffer.concat([crypto.randomBytes(32), Buffer.from(extraEntropy)]);
+  const seed = Buffer.from(crypto.hkdfSync('sha256', ikm, Buffer.from(DOMAIN), Buffer.from(`${DOMAIN}/identity-key`), 32));
+  const sig = ml_dsa65.keygen(seed);
+  seed.fill(0);
   return { sigPub: b64(sig.publicKey), sigSec: b64(sig.secretKey) };
 }
 

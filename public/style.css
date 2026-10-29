@@ -146,3 +146,36 @@ label { display: block; font-size: 13px; color: var(--mute); }
   .me { flex-direction: column; text-align: center; }
   .redeem { flex-direction: column; align-items: stretch; }
 }
+
+/* secret avatar */
+.create-flow { max-width: 1000px; margin: 0 auto; display: grid; gap: 16px; }
+.secret-step { display: grid; gap: 10px; }
+.secret-grid { display: grid; grid-template-columns: minmax(0, 1fr) 220px; gap: 16px; margin-top: 6px; }
+.pad { position: relative; height: 260px; border-radius: 16px; border: 1px dashed #3a4262; background: repeating-linear-gradient(45deg, #0b0e18, #0b0e18 12px, #0d1120 12px, #0d1120 24px); touch-action: none; cursor: crosshair; overflow: hidden; }
+.pad canvas { width: 100%; height: 100%; display: block; }
+.pad-hint { position: absolute; inset: 0; display: grid; place-items: center; color: var(--mute); pointer-events: none; font-size: 14px; letter-spacing: .08em; text-transform: uppercase; }
+.secret-preview { display: grid; justify-items: center; align-content: start; gap: 10px; }
+.secret-img { width: 180px; height: 180px; border-radius: 50%; overflow: hidden; background: var(--bg2); box-shadow: 0 0 0 4px #ffffff10, 0 20px 60px #4b3cff40; }
+.secret-img svg, .secret-check svg, .call-secret svg { width: 100%; height: 100%; display: block; }
+.secret-img.blank { display: grid; place-items: center; color: var(--mute); }
+.meter { width: 100%; height: 6px; border-radius: 99px; background: var(--bg2); overflow: hidden; }
+.meter span { display: block; height: 100%; width: 0; background: var(--grad); transition: width .2s; }
+.public-row { display: flex; gap: 18px; align-items: center; flex-wrap: wrap; }
+.public-row .grow { flex: 1; min-width: 200px; }
+.scan-pair { display: flex; gap: 14px; justify-content: center; align-items: center; }
+.scan-pair .scanner { margin: 0; }
+.secret-check { width: 110px; height: 110px; border-radius: 50%; overflow: hidden; flex: none; background: var(--bg2); box-shadow: 0 0 0 3px #3ddc9755; }
+.secret-check.sm { width: 34px; height: 34px; box-shadow: none; filter: blur(6px); transition: filter .2s; }
+.secret-toggle { margin-left: auto; display: flex; align-items: center; gap: 10px; background: transparent; border: 1px solid var(--line); color: var(--mute); border-radius: 99px; padding: 6px 14px 6px 6px; font: inherit; font-size: 13px; cursor: pointer; }
+.secret-toggle.shown .secret-check.sm { filter: none; width: 64px; height: 64px; }
+.call-secret { position: absolute; left: 20px; bottom: 30px; width: 46px; height: 46px; border-radius: 50%; overflow: hidden; box-shadow: 0 0 0 2px #3ddc9780; }
+@media (max-width: 760px) {
+  .secret-grid { grid-template-columns: 1fr; }
+  .pad { height: 200px; }
+  .me .secret-toggle { margin: 0 auto; }
+}
+
+/* official Veyns lockup */
+.brand .lockup { width: auto; height: 22px; }
+.brand .product { font-weight: 500; color: var(--mute); padding-left: 10px; margin-left: 2px; border-left: 1px solid var(--line); line-height: 22px; }
+.palm-mark img { width: 76px; height: auto; }

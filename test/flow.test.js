@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import crypto from 'node:crypto';
 import createTestnet from 'hyperdht/testnet.js';
 import WebSocket from 'ws';
 import { startSimIssuer } from '../src/sim-issuer.js';
@@ -47,7 +48,7 @@ async function onboard(node, label) {
   const { token } = await (await fetch(`${sim.issuer}/signin`, { method: 'POST', body: JSON.stringify({ client: sim.clientId, nonce, label }) })).json();
   await api(node, '/api/onboard/signin', { token });
   const avatar = 'data:image/svg+xml;base64,' + Buffer.from(`<svg xmlns="http://www.w3.org/2000/svg"><text>${label}</text></svg>`).toString('base64');
-  await api(node, '/api/onboard/create', { name: label, avatar });
+  await api(node, '/api/onboard/create', { name: label, avatar, secretAvatar: secret() });
   await palm(node, 'enroll');
   await until(() => node.view().stage === 'ready', `${label} identity`);
 }
@@ -71,6 +72,7 @@ function wsOf(node) {
   return new Promise(resolve => ws.on('open', () => resolve(ws)));
 }
 
+const secret = () => crypto.randomBytes(32).toString('base64url');
 const common = () => ({ issuer: sim.issuer, clientId: sim.clientId, backendSecret: sim.secret, simulated: true, bootstrap: testnet.bootstrap });
 
 before(async () => {
@@ -97,6 +99,27 @@ test('identity cards are palm-bound', () => {
   assert.ok(alice.store.card.palm.decision, 'the enrollment palm proof is inside the card');
 });
 
+test('the secret avatar is required, and stays on the device', async () => {
+  assert.match(alice.view().secretAvatar, /^[\w-]{43}$/);
+  assert.ok(!JSON.stringify(alice.store.card).includes(alice.store.secretAvatar), 'not in the public card');
+  const fresh = await startNode({ ...common(), name: 'nosecret', port: 17106, dataDir: path.join(tmp, 'nosecret') });
+  try {
+    const { nonce } = await api(fresh, '/api/onboard/start', {});
+    const { token } = await (await fetch(`${sim.issuer}/signin`, { method: 'POST', body: JSON.stringify({ client: sim.clientId, nonce, label: 'NoSecret' }) })).json();
+    await api(fresh, '/api/onboard/signin', { token });
+    await assert.rejects(api(fresh, '/api/onboard/create', { name: 'N', avatar: 'data:image/png;base64,AA' }), /Draw your secret avatar first/);
+  } finally {
+    await fresh.close();
+  }
+});
+
+test('the node refuses requests for a foreign Host name (DNS rebinding)', async () => {
+  const res = await new Promise(resolve => {
+    import('node:http').then(({ request }) => request({ host: '127.0.0.1', port: ports.alice, path: '/api/state', headers: { host: 'evil.example:80' } }, resolve).end());
+  });
+  assert.equal(res.statusCode, 421);
+});
+
 test('a palm-signed invite connects two people, and works once', async () => {
   await befriend(alice, bob);
   const used = alice.view().invites.find(i => i.status === 'used');
@@ -121,7 +144,7 @@ test('one palm, one identity: a second identity on Bob\'s palm is refused', asyn
     const { nonce } = await api(twin, '/api/onboard/start', {});
     const { token } = await (await fetch(`${sim.issuer}/signin`, { method: 'POST', body: JSON.stringify({ client: sim.clientId, nonce, sub: bob.view().human }) })).json();
     await api(twin, '/api/onboard/signin', { token });
-    await api(twin, '/api/onboard/create', { name: 'Bob 2', avatar: 'data:image/png;base64,AA' });
+    await api(twin, '/api/onboard/create', { name: 'Bob 2', avatar: 'data:image/png;base64,AA', secretAvatar: secret() });
     await palm(twin, 'enroll');
     await until(() => twin.view().stage === 'ready', 'twin identity');
 

@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Veyns Call</title>
-  <link rel="icon" href="favicon.svg">
+  <link rel="icon" href="veyns-symbol-white.png">
   <link rel="stylesheet" href="style.css">
 </head>
 <body>
@@ -14,7 +14,7 @@
   </div>
 
   <header class="top">
-    <div class="brand"><img src="favicon.svg" alt=""><span>Veyns Call</span></div>
+    <div class="brand"><img class="lockup" src="veyns-lockup-white.png" alt="Veyns"><span class="product">Call</span></div>
     <div class="pq-chip" title="Every call: ML-KEM-768 + X25519 key exchange, ML-DSA-65 identities, AES-256-GCM frames">Post-quantum · peer to peer</div>
   </header>
 
@@ -22,7 +22,7 @@
     <!-- 1. Palm sign-in -->
     <section class="view" id="view-signin" hidden>
       <div class="hero">
-        <div class="palm-mark"><svg viewBox="0 0 120 120" aria-hidden="true"><use href="#palm"/></svg></div>
+        <div class="palm-mark"><img src="veyns-symbol-white.png" alt=""></div>
         <h1>Only humans call here.</h1>
         <p class="lede">Every call on Veyns Call starts and is answered with a palm scan. A bot or a deepfake can't do that, even if it has your device.</p>
         <button class="btn primary" id="signin" type="button">Connect my palm</button>
@@ -32,20 +32,37 @@
 
     <!-- 2. Avatar, key, palm -->
     <section class="view" id="view-create" hidden>
-      <div class="create">
-        <div class="avatar-studio">
-          <img class="avatar xl" id="avatar-preview" alt="Your avatar">
-          <div class="row">
-            <button class="btn ghost small" id="avatar-shuffle" type="button">New pattern</button>
-            <label class="btn ghost small">Use a photo<input type="file" id="avatar-file" accept="image/*" hidden></label>
+      <div class="create-flow">
+        <section class="card secret-step">
+          <p class="eyebrow">1 · Your secret avatar</p>
+          <h2>Draw it into existence</h2>
+          <p class="mute">Move, tap and scribble in the pad. Every movement is mixed into a 256-bit seed that shapes this picture and strengthens your key. <b>Only you will ever see it.</b> It appears whenever Veyns Call asks for your palm, so you know it's really your app.</p>
+          <div class="secret-grid">
+            <div class="pad" id="pad"><canvas></canvas><span class="pad-hint" id="pad-hint">Draw here</span></div>
+            <div class="secret-preview">
+              <div class="secret-img" id="secret-preview"></div>
+              <div class="meter"><span id="entropy-bar"></span></div>
+              <p class="mono small" id="entropy-text">0 of 256 bits</p>
+              <button class="btn ghost small" id="pad-reset" type="button">Start over</button>
+            </div>
           </div>
-        </div>
-        <form id="create-form" class="stack">
-          <p class="eyebrow">Step 2 of 2</p>
-          <h1>Make your identity</h1>
-          <p class="lede">Pick a name and avatar. Your device generates a post-quantum key (ML-DSA-65), then your palm binds it to you. Nobody, including us, can make another one in your name without your palm.</p>
-          <label>Name<input name="name" maxlength="40" required autocomplete="nickname" placeholder="How contacts see you"></label>
-          <button class="btn primary" type="submit">Create key and scan palm</button>
+        </section>
+
+        <form id="create-form" class="card stack">
+          <p class="eyebrow">2 · What contacts see</p>
+          <div class="public-row">
+            <div class="avatar-studio">
+              <img class="avatar lg" id="avatar-preview" alt="Your public picture">
+              <div class="row">
+                <button class="btn ghost small" id="avatar-shuffle" type="button">New pattern</button>
+                <label class="btn ghost small">Photo<input type="file" id="avatar-file" accept="image/*" hidden></label>
+              </div>
+            </div>
+            <label class="grow">Name<input name="name" maxlength="40" required autocomplete="nickname" placeholder="How contacts see you"></label>
+          </div>
+          <p class="eyebrow">3 · Your palm</p>
+          <p class="mute">Your device makes a post-quantum key (ML-DSA-65) from fresh randomness plus your secret avatar's seed, and your palm binds it to you. Nobody can make another identity with your palm.</p>
+          <button class="btn primary" type="submit" id="create-submit" disabled>Draw your secret avatar first</button>
           <p class="err" id="create-error"></p>
         </form>
       </div>
@@ -61,6 +78,9 @@
             <p class="mono" id="me-fp" title="Your ML-DSA-65 key fingerprint"></p>
             <p class="badge ok">Palm-bound identity</p>
           </div>
+          <button class="secret-toggle" id="secret-toggle" type="button" title="Show your secret avatar (only you can see it)">
+            <span class="secret-check sm" id="me-secret"></span><span id="secret-toggle-text">Show secret avatar</span>
+          </button>
         </aside>
 
         <section class="card contacts">
@@ -93,7 +113,11 @@
   <!-- Palm scan sheet -->
   <div class="sheet" id="scan-sheet" hidden>
     <div class="sheet-card">
-      <div class="scanner"><svg viewBox="0 0 120 120" aria-hidden="true"><use href="#palm"/></svg><span class="beam"></span></div>
+      <div class="scan-pair">
+        <div class="secret-check" id="scan-secret" title="Your secret avatar"></div>
+        <div class="scanner"><svg viewBox="0 0 120 120" aria-hidden="true"><use href="#palm"/></svg><span class="beam"></span></div>
+      </div>
+      <p class="fine" id="scan-secret-note">This is your secret avatar. If a palm request ever comes without it, it isn't from your Veyns Call.</p>
       <p class="eyebrow" id="scan-purpose">Palm scan</p>
       <h2 id="scan-statement"></h2>
       <p class="mute" id="scan-status">Put your palm on your Veyns scanner.</p>
@@ -115,6 +139,7 @@
       <p id="call-state"></p>
       <p class="mono small" id="call-fp"></p>
     </div>
+    <div class="call-secret" id="call-secret" title="Your secret avatar: this screen is from your own Veyns Call"></div>
     <div class="call-proofs" id="call-proofs"></div>
     <div class="call-bar">
       <button class="btn primary" id="call-answer" type="button" hidden>Answer with palm</button>
