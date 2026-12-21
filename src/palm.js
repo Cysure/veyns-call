@@ -1,4 +1,5 @@
 import crypto from 'node:crypto';
+import { ml_dsa44 } from '@noble/post-quantum/ml-dsa.js';
 import { canonicalJson } from './pq.js';
 
 /**
@@ -47,7 +48,13 @@ function decodeJwt(token) {
  *                 A proof from any other issuer is refused, so nobody can stand up
  *                 their own "Veyns" and mint palm scans.
  */
-export function createPalmVerifier({ trusted, now = () => Math.floor(Date.now() / 1000), fetchImpl = fetch }) {
+/**
+ * @param alg      the signature algorithm the Veyns client is registered with: ES256, or
+ *                 ML-DSA-44 (FIPS 204, JWKS key type AKP). It is pinned, so a token signed
+ *                 any other way is refused and a post-quantum client cannot be downgraded.
+ */
+export function createPalmVerifier({ trusted, alg = 'ES256', now = () => Math.floor(Date.now() / 1000), fetchImpl = fetch }) {
+  if (alg !== 'ES256' && alg !== 'ML-DSA-44') throw new Error(`Unsupported token algorithm ${alg}.`);
   const jwks = new Map(); // issuer -> { keys, loadedAt }
 
   async function key(issuer, kid) {
@@ -63,8 +70,13 @@ export function createPalmVerifier({ trusted, now = () => Math.floor(Date.now() 
       }
       const keys = new Map();
       for (const k of body.keys || []) {
-        if (k.kty !== 'EC' || k.crv !== 'P-256' || !k.kid) continue;
-        keys.set(k.kid, crypto.createPublicKey({ key: { kty: 'EC', crv: 'P-256', x: k.x, y: k.y }, format: 'jwk' }));
+        if (!k.kid) continue;
+        if (alg === 'ES256' && k.kty === 'EC' && k.crv === 'P-256') {
+          keys.set(k.kid, crypto.createPublicKey({ key: { kty: 'EC', crv: 'P-256', x: k.x, y: k.y }, format: 'jwk' }));
+        } else if (alg === 'ML-DSA-44' && k.kty === 'AKP' && k.alg === 'ML-DSA-44' && typeof k.pub === 'string') {
+          const pub = Buffer.from(k.pub, 'base64url');
+          if (pub.length === 1312) keys.set(k.kid, pub);
+        }
       }
       entry = { keys, loadedAt: now() };
       jwks.set(issuer, entry);
@@ -77,14 +89,22 @@ export function createPalmVerifier({ trusted, now = () => Math.floor(Date.now() 
   /** Checks the token's signature and origin only. Returns its claims. */
   async function verifyToken(token, { allowExpired = false } = {}) {
     const { parts, header, claims } = decodeJwt(token);
-    if (header.alg !== 'ES256') throw new HttpError(401, 'not ES256');
+    if (header.alg !== alg) throw new HttpError(401, `signed with ${header.alg}, expected ${alg}`);
     if (!trusted.has(claims.iss)) throw new HttpError(401, `untrusted issuer ${claims.iss}`);
     const k = await key(claims.iss, header.kid);
-    const ok = crypto.verify('sha256', Buffer.from(`${parts[0]}.${parts[1]}`),
-      { key: k, dsaEncoding: 'ieee-p1363' }, Buffer.from(parts[2], 'base64url'));
+    const signed = Buffer.from(`${parts[0]}.${parts[1]}`);
+    const sig = Buffer.from(parts[2], 'base64url');
+    let ok = false;
+    try {
+      ok = alg === 'ES256'
+        ? crypto.verify('sha256', signed, { key: k, dsaEncoding: 'ieee-p1363' }, sig)
+        : ml_dsa44.verify(sig, signed, k);
+    } catch { ok = false; }
     if (!ok) throw new HttpError(401, 'signature did not verify');
+    const clientId = trusted.get(claims.iss);
+    const audience = Array.isArray(claims.aud) ? claims.aud : [claims.aud];
     const problem =
-      claims.aud !== trusted.get(claims.iss) ? 'issued for a different app'
+      !audience.includes(clientId) ? 'issued for a different app'
       : !allowExpired && (typeof claims.exp !== 'number' || claims.exp + LEEWAY <= now()) ? 'expired'
       : typeof claims.sub !== 'string' || !claims.sub ? 'missing subject'
       : null;
@@ -102,7 +122,7 @@ export function createPalmVerifier({ trusted, now = () => Math.floor(Date.now() 
    */
   async function verifyPalm(proof, { statement, details, human, maxAge, notBefore }) {
     const claims = await verifyToken(proof?.decision, { allowExpired: maxAge === undefined });
-    const subject = humanOf(claims.sub, claims.aud);
+    const subject = humanOf(claims.sub, trusted.get(claims.iss));
     const t = now();
     const problem =
       claims.veyns_intent !== 'action' ? 'not an approval'

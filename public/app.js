@@ -37,7 +37,7 @@ function connect() {
 function render(next) {
   const prevCall = state?.call;
   state = next;
-  document.title = state.me ? `Veyns Call · ${state.me.name}` : 'Veyns Call';
+  document.title = state.me ? `Palmwire · ${state.me.name}` : 'Palmwire';
   $('sim-banner').hidden = !state.config.simulated;
   if (state.device) $('device-link').href = state.device;
   $('view-signin').hidden = state.stage !== 'signin';
@@ -63,8 +63,8 @@ function renderHome() {
     <li class="contact ${c.online ? 'online' : ''}">
       <img class="avatar sm" src="${esc(c.avatar)}" alt="">
       <div class="who"><b>${esc(c.name)} <span class="mute">@${esc(c.handle || '')}</span></b><span class="mono"><span class="dot"></span>${c.online ? 'online' : 'offline'} · ✓ palm · ${esc(c.fingerprint.slice(0, 9))}</span></div>
-      <button class="btn ghost icon" data-call="${esc(c.id)}" data-video="0" ${c.online ? '' : 'disabled'} title="Voice call" aria-label="Voice call ${esc(c.name)}">📞</button>
-      <button class="btn primary icon" data-call="${esc(c.id)}" data-video="1" ${c.online ? '' : 'disabled'} title="Video call" aria-label="Video call ${esc(c.name)}">🎥</button>
+      <button class="btn ghost icon" data-call="${esc(c.id)}" data-video="0" ${c.online ? '' : 'disabled'} title="Voice call" aria-label="Voice call ${esc(c.name)}"><svg class="ic" viewBox="0 0 24 24"><path d="M5 4h3l2 5-2.5 1.5a11 11 0 0 0 6 6L15 14l5 2v3a2 2 0 0 1-2 2A16 16 0 0 1 3 6a2 2 0 0 1 2-2z"/></svg></button>
+      <button class="btn primary icon" data-call="${esc(c.id)}" data-video="1" ${c.online ? '' : 'disabled'} title="Video call" aria-label="Video call ${esc(c.name)}"><svg class="ic" viewBox="0 0 24 24"><rect x="3" y="6" width="13" height="12" rx="2"/><path d="M16 10.5l5-3v9l-5-3z"/></svg></button>
     </li>`).join('');
 
   const person = (p, actions) => `
@@ -92,6 +92,7 @@ function renderHome() {
     </li>`).join('');
   $('redeeming').hidden = !redeeming;
 
+  renderRecordings();
   $('events').innerHTML = events.map(e => `<li class="${e.kind === 'blocked' ? 'blocked' : ''}"><time>${time(e.at)}</time><span class="k-${e.kind}"></span><span>${esc(e.text)}</span></li>`).join('');
 }
 
@@ -123,7 +124,7 @@ const CALL_TEXT = {
 function renderCall(prev) {
   const c = state.call;
   $('call').hidden = !c;
-  if (!c) { media.stop(); return; }
+  if (!c) { media.stop(); tap.stop(); return; }
   $('call-avatar').src = c.peer?.avatar || '';
   if (secretSvg && !$('call-secret').innerHTML) $('call-secret').innerHTML = secretSvg;
   $('call-name').textContent = c.peer?.name || 'Unknown';
@@ -136,6 +137,7 @@ function renderCall(prev) {
   $('call-presence').hidden = !live;
   $('call-presence').disabled = Boolean(c.presence);
   $('call-presence').textContent = c.presence ? 'Waiting for their palm…' : "Verify it's them";
+  renderVerified(c, prev, live);
   $('call-end').textContent = c.direction === 'in' && c.state === 'incoming' ? 'Decline' : c.state === 'ended' ? 'Close' : 'End';
   const callerOk = c.proofs?.caller, calleeOk = c.proofs?.callee;
   $('call-proofs').innerHTML = [
@@ -145,8 +147,65 @@ function renderCall(prev) {
   ].join('');
   $('call-note').textContent = live ? 'Media goes peer to peer. No server can see or record this call.' : '';
 
+  // Recording: asked for by one side, agreed by the other, written only to each person's own disk.
+  const rec = live ? c.recording : null;
+  $('call-rec').hidden = !live;
+  $('call-rec').disabled = rec?.state === 'asking' || rec?.state === 'asked';
+  $('call-rec').classList.toggle('on', rec?.state === 'on');
+  $('call-rec').textContent = rec?.state === 'on' ? 'Stop recording' : 'Record';
+  $('rec-ask').hidden = rec?.state !== 'asked';
+  $('rec-ask-who').textContent = c.peer?.name || 'They';
+  $('rec-ask-what').textContent = rec?.transcribe ? 'wants to record this call and make a transcript of it. You can allow the recording and still refuse the transcript.' : 'wants to record this call (no transcript).';
+  $('rec-allow-both').hidden = !rec?.transcribe;
+  $('rec-allow').textContent = rec?.transcribe ? 'Recording only' : 'Allow recording';
+  $('rec-allow').className = `btn small ${rec?.transcribe ? 'ghost' : 'primary'}`;
+  if (!live || rec) $('rec-menu').hidden = true;
+  $('rec-pill').hidden = !rec || rec.state === 'asked';
+  $('rec-pill').classList.toggle('wait', rec?.state === 'asking');
+  if (rec?.state === 'asking') $('rec-text').textContent = rec.transcribe ? 'Waiting for them to agree to recording and a transcript…' : 'Waiting for them to agree to recording…';
+  if (rec?.state === 'on') $('rec-pill').dataset.transcribe = rec.transcribe ? '1' : '0';
+  if (rec?.state === 'on') tap.start(rec.id); else tap.stop();
+
   if (live && !(prev && prev.id === c.id && prev.state === 'live')) media.start(c);
   if (!live) media.stop();
+}
+
+/* ------------------------------------------- palm verified, both sides */
+
+const clock = t => new Date(t * 1000).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+let bannerTimer = null;
+
+function showBanner(kind, text, hold) {
+  const b = $('vbanner');
+  clearTimeout(bannerTimer);
+  b.className = `vbanner ${kind}`;
+  $('vbanner-ic').textContent = kind === 'ok' ? '✓' : '';
+  $('vbanner-text').textContent = text;
+  b.hidden = false;
+  if (!hold) bannerTimer = setTimeout(() => { b.hidden = true; }, 7000);
+}
+
+/**
+ * A live call means both palms were verified to start it, so the green badge is always on.
+ * A re-check shows on both screens: the asker sees the result, and the person who scanned
+ * sees that the other side accepted it.
+ */
+function renderVerified(c, prev, live) {
+  const who = c.peer?.name || 'They';
+  const peerOk = live || (c.direction === 'in' && c.proofs?.caller);
+  $('vb-them').hidden = !peerOk;
+  $('vb-them-text').textContent = c.checkedThem ? `Palm verified · re-checked ${clock(c.checkedThem)}` : 'Palm verified';
+  $('vb-me').hidden = !live;
+  $('vb-me-text').textContent = c.checkedMe ? `You: re-verified ${clock(c.checkedMe)}` : 'You: palm verified';
+  $('call-avatar').classList.toggle('verified', Boolean(peerOk));
+  if (!live) { $('vbanner').hidden = true; return; }
+  const same = prev && prev.id === c.id;
+  if (c.checkedThem && (!same || prev.checkedThem !== c.checkedThem)) showBanner('ok', `${who} verified their palm. It's really them.`);
+  else if (c.checkedMe && (!same || prev.checkedMe !== c.checkedMe)) showBanner('ok', `You verified your palm. ${who} sees you are verified.`);
+  else if (c.askedMe?.status === 'scanning') showBanner('wait', `${who} asked you to verify it's you. Scan your palm.`, true);
+  else if (c.askedMe?.status === 'sent') showBanner('wait', `Palm scanned. Waiting for ${who} to confirm…`, true);
+  else if (c.presence) showBanner('wait', `Waiting for ${who} to scan their palm…`, true);
+  else if (same && (prev.presence || prev.askedMe) && !$('vbanner').classList.contains('ok')) $('vbanner').hidden = true;
 }
 
 /* ------------------------------------------------------------- media */
@@ -218,6 +277,7 @@ const media = (() => {
     $('local').srcObject = null;
     $('remote').removeAttribute('src');
     $('remote').load();
+    $('hear').hidden = true;
     ms = sb = null;
     queue = [];
   }
@@ -236,8 +296,27 @@ const media = (() => {
       sb.addEventListener('updateend', pump);
       pump();
     }, { once: true });
-    video.play().catch(() => { video.muted = true; video.play().catch(() => {}); });
+    video.muted = false;
+    $('hear').hidden = true;
+    video.play().catch(() => {
+      // The browser refused sound without a fresh click (the palm scan took
+      // the focus away). Play muted so the picture runs, and ask for a tap.
+      video.muted = true;
+      video.play().catch(() => {});
+      $('hear').hidden = false;
+    });
   }
+
+  function unmuteRemote() {
+    const video = $('remote');
+    if (!video.muted) return;
+    video.muted = false;
+    video.play().then(() => { $('hear').hidden = true; }).catch(() => { video.muted = true; });
+  }
+  $('hear').addEventListener('click', unmuteRemote);
+  // Any click on the page counts as permission to play sound.
+  document.addEventListener('pointerdown', unmuteRemote, true);
+  document.addEventListener('keydown', unmuteRemote, true);
 
   function pump() {
     if (!sb || sb.updating || !queue.length) return;
@@ -261,8 +340,141 @@ const media = (() => {
     pump();
   }
 
-  return { start, stop, receive, resetRemote };
+  return { start, stop, receive, resetRemote, get stream() { return stream; } };
 })();
+
+/* --------------------------------------------------------- recording */
+
+// Mixes my microphone (left) and the other person (right) into 16 kHz stereo PCM and posts it
+// to this computer's own node, which writes it to disk. Nothing here talks to anyone else.
+const tap = (() => {
+  let ac = null, node = null, id = null, pending = [], timer = null, clockTimer = null, startedAt = 0;
+
+  let pos = 0; // read position carried between flushes, in input samples
+
+  /** Joins the blocks and resamples them to 16 kHz (the audio card may run at 44.1 or 48 kHz). */
+  function flush() {
+    if (!pending.length || !id) return;
+    let n = 0;
+    for (const [l] of pending) n += l.length;
+    const L = new Float32Array(n), R = new Float32Array(n);
+    let k = 0;
+    for (const [l, r] of pending) { L.set(l, k); R.set(r, k); k += l.length; }
+    pending = [];
+    const step = (ac?.sampleRate || 16000) / 16000;
+    const out = [];
+    for (; pos < n - 1; pos += step) {
+      const i = Math.floor(pos), f = pos - i;
+      out.push(L[i] + (L[i + 1] - L[i]) * f, R[i] + (R[i + 1] - R[i]) * f);
+    }
+    pos -= n;
+    if (pos < 0) pos = 0;
+    const pcm = new Int16Array(out.length);
+    for (let i = 0; i < out.length; i++) pcm[i] = Math.max(-1, Math.min(1, out[i])) * 0x7fff;
+    fetch(`/api/rec/pcm?id=${encodeURIComponent(id)}`, { method: 'POST', headers: { 'content-type': 'application/octet-stream' }, body: pcm.buffer }).catch(() => {});
+  }
+
+  async function start(recId) {
+    if (id === recId) return;
+    stop();
+    id = recId;
+    startedAt = Date.now();
+    try {
+      ac = new AudioContext();
+      pos = 0;
+      await ac.audioWorklet.addModule('rec-worklet.js');
+      if (id !== recId) return;
+      const merger = ac.createChannelMerger(2);
+      const mine = media.stream?.getAudioTracks().length ? media.stream : null;
+      if (mine) ac.createMediaStreamSource(new MediaStream(mine.getAudioTracks())).connect(merger, 0, 0);
+      const remoteEl = $('remote');
+      const theirs = (remoteEl.captureStream || remoteEl.mozCaptureStream)?.call(remoteEl);
+      const wire = () => {
+        if (theirs?.getAudioTracks().length) ac.createMediaStreamSource(new MediaStream(theirs.getAudioTracks())).connect(merger, 0, 1);
+      };
+      if (theirs?.getAudioTracks().length) wire(); else theirs?.addEventListener('addtrack', wire, { once: true });
+      node = new AudioWorkletNode(ac, 'call-tap', { numberOfInputs: 1, numberOfOutputs: 1, outputChannelCount: [2] });
+      node.port.onmessage = e => pending.push(e.data);
+      const silent = ac.createGain();
+      silent.gain.value = 0;
+      merger.connect(node).connect(silent).connect(ac.destination);
+      await ac.resume();
+      timer = setInterval(flush, 1000);
+    } catch (error) {
+      console.warn('recording could not start', error);
+    }
+    const tick = () => {
+      const s = Math.floor((Date.now() - startedAt) / 1000);
+      const text = $('rec-pill').dataset.transcribe === '1' ? ' · transcript agreed' : ' · no transcript';
+      $('rec-text').textContent = `REC ${String(Math.floor(s / 60)).padStart(2, '0')}:${String(s % 60).padStart(2, '0')}${text} · saved only on this computer`;
+    };
+    tick();
+    clockTimer = setInterval(tick, 1000);
+  }
+
+  function stop() {
+    if (!id) return;
+    flush();
+    clearInterval(timer); clearInterval(clockTimer);
+    timer = clockTimer = null;
+    try { node?.disconnect(); } catch {}
+    ac?.close().catch(() => {});
+    ac = node = id = null;
+    pending = [];
+  }
+
+  return { start, stop };
+})();
+
+/* -------------------------------------------------------- recordings */
+
+const REC_STATUS = {
+  recording: ['Recording…', ''], saved: ['Recording only', ''], queued: ['Waiting to transcribe', ''], transcribing: ['Transcribing on this computer…', ''],
+  done: ['Transcribed', 'done'], failed: ['Transcription failed', 'bad'], 'no-engine': ['No transcription engine', 'bad'], empty: ['Too short to keep', 'bad'],
+};
+const openTranscripts = new Map();
+
+function renderRecordings() {
+  const list = state.recordings || [];
+  $('recs-empty').hidden = list.length > 0;
+  const clock = sec => `${Math.floor(sec / 60)}:${String(sec % 60).padStart(2, '0')}`;
+  const html = list.map(r => {
+    const [label, tone] = REC_STATUS[r.status] || [r.status, ''];
+    const shown = openTranscripts.get(r.id);
+    return `
+    <li class="rec-item" data-rec="${esc(r.id)}">
+      <div class="rec-top">
+        <div class="grow"><b>${esc(r.peer || 'Call')}</b><span class="mute small">${new Date(r.startedAt).toLocaleString([], { dateStyle: 'medium', timeStyle: 'short' })} · ${clock(r.seconds || 0)}${r.language ? ` · ${esc(r.language)}` : ''}${r.transcribe ? '' : ' · transcript not agreed'}</span></div>
+        <span class="rec-status ${tone}" title="${esc(r.error || '')}">${label}</span>
+        ${r.status === 'done' ? `<button class="btn small ghost" data-rec-text="${esc(r.id)}">${shown ? 'Hide transcript' : 'Transcript'}</button><a class="btn small ghost" href="/api/recordings/${esc(r.id)}/transcript.txt?download">Save .txt</a>` : ''}
+        ${r.transcribe && ['failed', 'no-engine'].includes(r.status) ? `<button class="btn small ghost" data-rec-retry="${esc(r.id)}">Transcribe</button>` : ''}
+        ${!['recording', 'transcribing'].includes(r.status) ? `<button class="btn small ghost" data-rec-del="${esc(r.id)}" title="Delete the audio and transcript from this computer">Delete</button>` : ''}
+      </div>
+      ${r.error ? `<p class="mute small">${esc(r.error)}</p>` : ''}
+      ${r.status !== 'recording' && r.status !== 'empty' ? `<audio controls preload="none" src="/api/recordings/${esc(r.id)}/audio.wav"></audio>` : ''}
+      ${shown ? `<div class="transcript">${shown.lines.length ? shown.lines.map(l => `<p><time>${clock(Math.floor(l.at / 1000))}</time><span class="who-${l.who}">${l.who === 'me' ? 'You' : l.who === 'them' ? esc(r.peer || 'Them') : 'Both'}</span><span>${esc(l.text)}</span></p>`).join('') : '<div class="mute">Nothing was said.</div>'}</div>` : ''}
+    </li>`;
+  }).join('');
+  // Re-rendering would restart any audio that is playing, so only touch the list when it changed.
+  if ($('recs').dataset.html !== html) { $('recs').innerHTML = html; $('recs').dataset.html = html; }
+}
+
+document.addEventListener('click', async e => {
+  const t = e.target.closest('[data-rec-text],[data-rec-retry],[data-rec-del],#recs-folder');
+  if (!t) return;
+  if (t.id === 'recs-folder') return api('/api/recordings/reveal', {});
+  if (t.dataset.recText) {
+    const id = t.dataset.recText;
+    if (openTranscripts.has(id)) openTranscripts.delete(id);
+    else openTranscripts.set(id, await api('/api/recordings/transcript', { id }));
+    return renderRecordings();
+  }
+  if (t.dataset.recRetry) return render(await api('/api/recordings/retry', { id: t.dataset.recRetry }));
+  if (t.dataset.recDel && confirm('Delete this recording and its transcript from this computer? This cannot be undone.')) {
+    openTranscripts.delete(t.dataset.recDel);
+    render(await api('/api/recordings/delete', { id: t.dataset.recDel }));
+  }
+});
 
 /* ----------------------------------------------------- secret avatar */
 
@@ -287,6 +499,12 @@ function startPad() {
 }
 $('pad-reset').addEventListener('click', () => pad?.reset());
 
+$('theme-btn').addEventListener('click', () => {
+  const next = document.documentElement.getAttribute('data-theme') === 'light' ? 'dark' : 'light';
+  document.documentElement.setAttribute('data-theme', next);
+  try { localStorage.setItem('palmwire-theme', next); } catch {}
+});
+
 $('secret-toggle').addEventListener('click', () => {
   const shown = $('secret-toggle').classList.toggle('shown');
   // Only put the picture in the page while it is meant to be visible.
@@ -296,15 +514,9 @@ $('secret-toggle').addEventListener('click', () => {
 
 /* ------------------------------------------------------------ avatar */
 
-/** A generated avatar: a gradient with vein-like curves, unique per shuffle. */
+/** A generated public avatar: a cartoon person from a fresh random seed on every shuffle. */
 function shuffleAvatar() {
-  const r = () => Math.random();
-  const h1 = Math.floor(r() * 360), h2 = (h1 + 60 + Math.floor(r() * 120)) % 360;
-  const veins = Array.from({ length: 5 }, (_, i) => {
-    const x = 30 + i * 17 + r() * 10, c1 = 40 + r() * 60, c2 = 100 + r() * 60;
-    return `<path d="M${x} 170 C ${x + (r() - .5) * 60} ${c2}, ${x + (r() - .5) * 60} ${c1}, ${x + (r() - .5) * 40} ${10 + r() * 30}" />`;
-  }).join('');
-  const svg = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 160 160"><defs><linearGradient id="g" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="hsl(${h1} 85% 58%)"/><stop offset="1" stop-color="hsl(${h2} 85% 45%)"/></linearGradient></defs><rect width="160" height="160" fill="url(#g)"/><g fill="none" stroke="#fff" stroke-opacity=".55" stroke-width="3" stroke-linecap="round">${veins}</g></svg>`;
+  const svg = secretAvatarSvg(crypto.getRandomValues(new Uint8Array(32))).replace('Your secret avatar', 'Your avatar');
   avatar = `data:image/svg+xml;base64,${btoa(svg)}`;
   $('avatar-preview').src = avatar;
 }
@@ -397,6 +609,20 @@ document.addEventListener('click', guard('invite-error', async e => {
 
 $('scan-cancel').addEventListener('click', e => api('/api/scans/cancel', { id: e.target.dataset.id }));
 $('call-answer').addEventListener('click', () => api('/api/calls/answer', { id: state.call.id }).catch(alert));
+$('call-rec').addEventListener('click', () => {
+  const c = state.call;
+  if (c.recording?.state === 'on') return api('/api/calls/record/stop', { id: c.id }).catch(e => alert(e.message));
+  $('rec-menu').hidden = !$('rec-menu').hidden;
+});
+document.addEventListener('click', e => {
+  const t = e.target.closest('[data-rec-ask]');
+  if (!t) return;
+  $('rec-menu').hidden = true;
+  api('/api/calls/record', { id: state.call.id, transcribe: t.dataset.recAsk === '1' }).catch(err => alert(err.message));
+});
+$('rec-allow-both').addEventListener('click', () => api('/api/calls/record/answer', { id: state.call.id, allow: true, transcribe: true }).catch(e => alert(e.message)));
+$('rec-allow').addEventListener('click', () => api('/api/calls/record/answer', { id: state.call.id, allow: true, transcribe: false }).catch(e => alert(e.message)));
+$('rec-deny').addEventListener('click', () => api('/api/calls/record/answer', { id: state.call.id, allow: false }).catch(e => alert(e.message)));
 $('call-presence').addEventListener('click', () => api('/api/calls/presence', { id: state.call.id }).catch(alert));
 $('call-end').addEventListener('click', () => {
   const c = state.call;

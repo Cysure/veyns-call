@@ -240,6 +240,10 @@ test('a call goes live only after both palms, and media flows', async () => {
   await api(alice, '/api/calls/presence', { id: incoming.id });
   await palm(bob, 'presence');
   await until(() => alice.view().events.some(e => e.text.includes('re-confirmed')), 'presence confirmed');
+  // Both sides see the result: Alice that Bob is verified, Bob that Alice accepted his palm.
+  await until(() => bob.view().call?.checkedMe, 'Bob told his palm was accepted');
+  assert.ok(alice.view().call.checkedThem, 'Alice records the re-check');
+  assert.equal(bob.view().call.askedMe, null);
   assert.equal(alice.view().call.state, 'live');
 
   await api(alice, '/api/calls/hangup', { id: incoming.id });

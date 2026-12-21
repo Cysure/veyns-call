@@ -3,8 +3,9 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>Veyns Call</title>
-  <link rel="icon" href="veyns-symbol-white.png">
+  <title>Palmwire</title>
+  <link rel="icon" href="palmwire-favicon.png" type="image/png">
+  <script src="theme.js"></script>
   <link rel="stylesheet" href="style.css">
 </head>
 <body>
@@ -14,18 +15,21 @@
   </div>
 
   <header class="top">
-    <div class="brand"><img class="lockup" src="veyns-lockup-white.png" alt="Veyns"><span class="product">Call</span></div>
-    <div class="pq-chip" title="Every call: ML-KEM-768 + X25519 key exchange, ML-DSA-65 identities, AES-256-GCM frames">Post-quantum · peer to peer</div>
+    <div class="brand"><img class="pw-logo lg-dark" src="palmwire-white.png" alt="Palmwire"><img class="pw-logo lg-light" src="palmwire-dark.png" alt="Palmwire"></div>
+    <div class="top-right"><div class="pq-chip" title="Every call: ML-KEM-768 + X25519 key exchange, ML-DSA-65 identities, AES-256-GCM frames">Post-quantum · peer to peer</div><button class="theme-btn" id="theme-btn" type="button" aria-label="Switch between dark and white"><svg class="i-moon" viewBox="0 0 24 24"><path d="M20 14.5A8 8 0 0 1 9.5 4a8 8 0 1 0 10.5 10.5z"/></svg><svg class="i-sun" viewBox="0 0 24 24"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.9 4.9l1.4 1.4M17.7 17.7l1.4 1.4M2 12h2M20 12h2M4.9 19.1l1.4-1.4M17.7 6.3l1.4-1.4"/></svg></button></div>
   </header>
 
   <main id="app">
     <!-- 1. Palm sign-in -->
     <section class="view" id="view-signin" hidden>
       <div class="hero">
-        <div class="palm-mark"><img src="veyns-symbol-white.png" alt=""></div>
-        <h1>Only humans call here.</h1>
-        <p class="lede">Every call on Veyns Call starts and is answered with a palm scan. A bot or a deepfake can't do that, even if it has your device.</p>
-        <button class="btn primary" id="signin" type="button">Connect my palm</button>
+        <div class="palm-mark pw"><img src="palmwire-mark.png" alt=""></div>
+        <span class="kicker">Where institutions connect</span>
+        <h1>Quantum Safe calls<br> for the people who matter.</h1>
+        <ul class="chips" aria-label="No bots. No fakes. Verified humans."><li>No bots</li><li>No fakes</li><li class="chip-on">Verified Humans</li></ul>
+        <p class="lede">Every call is started and answered with a live palm scan. A cloned voice or a deepfake face can say anything, but it can't place a call here or pick one up.</p>
+        <button class="btn primary" id="signin" type="button">Sign in with Veyns</button>
+        <p class="fine">Your palm stays with Veyns. Your calls stay between you.</p>
         <p class="err" id="signin-error"></p>
       </div>
     </section>
@@ -36,7 +40,7 @@
         <section class="card secret-step">
           <p class="eyebrow">1 · Your secret avatar</p>
           <h2>Draw it into existence</h2>
-          <p class="mute">Move, tap and scribble in the pad. Every movement is mixed into a 256-bit seed that shapes this picture and strengthens your key. <b>Only you will ever see it.</b> It appears whenever Veyns Call asks for your palm, so you know it's really your app.</p>
+          <p class="mute">Move, tap and scribble in the pad. Every movement is mixed into a 256-bit seed that shapes this picture and strengthens your key. <b>Only you will ever see it.</b> It appears whenever Palmwire asks for your palm, so you know it's really your app.</p>
           <div class="secret-grid">
             <div class="pad" id="pad"><canvas></canvas><span class="pad-hint" id="pad-hint">Draw here</span></div>
             <div class="secret-preview">
@@ -120,6 +124,13 @@
           <p class="err" id="invite-error"></p>
         </section>
 
+        <section class="card recs">
+          <div class="card-head"><h3>Recordings</h3><button class="link small" id="recs-folder" type="button">Open folder</button></div>
+          <p class="mute small">Recorded only when both people agree, and transcribed only when both agree to that too. Audio and transcripts stay on this computer: nothing is sent to Palmwire, Veyns or anyone else.</p>
+          <ul id="recs" class="list recs-list"></ul>
+          <p class="empty" id="recs-empty">No recordings yet. During a call, press Record to ask the other person.</p>
+        </section>
+
         <section class="card log">
           <div class="card-head"><h3>Security log</h3></div>
           <ul id="events" class="events"></ul>
@@ -135,7 +146,7 @@
         <div class="secret-check" id="scan-secret" title="Your secret avatar"></div>
         <div class="scanner"><svg viewBox="0 0 120 120" aria-hidden="true"><use href="#palm"/></svg><span class="beam"></span></div>
       </div>
-      <p class="fine" id="scan-secret-note">This is your secret avatar. If a palm request ever comes without it, it isn't from your Veyns Call.</p>
+      <p class="fine" id="scan-secret-note">This is your secret avatar. If a palm request ever comes without it, it isn't from your Palmwire.</p>
       <p class="eyebrow" id="scan-purpose">Palm scan</p>
       <h2 id="scan-statement"></h2>
       <p class="mute" id="scan-status">Put your palm on your Veyns scanner.</p>
@@ -154,17 +165,43 @@
     <div class="call-peer">
       <img class="avatar xl" id="call-avatar" alt="">
       <h2 id="call-name"></h2>
+      <div class="vbadges">
+        <span class="vbadge" id="vb-them" hidden><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M3.5 8.5l3 3 6-7"/></svg><span id="vb-them-text">Palm verified</span></span>
+        <span class="vbadge self" id="vb-me" hidden><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M3.5 8.5l3 3 6-7"/></svg><span id="vb-me-text">You: palm verified</span></span>
+      </div>
       <p id="call-state"></p>
       <p class="mono small" id="call-fp"></p>
     </div>
-    <div class="call-secret" id="call-secret" title="Your secret avatar: this screen is from your own Veyns Call"></div>
-    <div class="call-proofs" id="call-proofs"></div>
-    <div class="call-bar">
-      <button class="btn primary" id="call-answer" type="button" hidden>Answer with palm</button>
-      <button class="btn ghost" id="call-presence" type="button" hidden title="Ask them to scan their palm again">Verify it's them</button>
-      <button class="btn danger" id="call-end" type="button">End</button>
+    <div class="rec-ask" id="rec-ask" hidden>
+      <p><b id="rec-ask-who"></b> <span id="rec-ask-what"></span> Each of you keeps a copy on your own computer only.</p>
+      <div class="row center">
+        <button class="btn small primary" id="rec-allow-both" type="button">Allow recording and transcript</button>
+        <button class="btn small primary" id="rec-allow" type="button">Allow recording</button>
+        <button class="btn small ghost" id="rec-deny" type="button">No</button>
+      </div>
     </div>
-    <p class="call-note" id="call-note"></p>
+    <div class="rec-menu" id="rec-menu" hidden>
+      <p class="mute small">The other person is asked first. Nothing starts until they agree.</p>
+      <button class="btn small ghost" data-rec-ask="0" type="button">Record only</button>
+      <button class="btn small ghost" data-rec-ask="1" type="button">Record and transcribe</button>
+      <p class="fine">A transcript needs its own yes. They can agree to the recording and still say no to the transcript.</p>
+    </div>
+    <div class="call-foot">
+      <div class="rec-pill" id="rec-pill" hidden><span class="rec-dot"></span><span id="rec-text">REC</span></div>
+      <div class="call-proofs" id="call-proofs"></div>
+      <div class="vbanner" id="vbanner" hidden role="status" aria-live="polite"><span class="vb-ic" id="vbanner-ic"></span><span id="vbanner-text"></span></div>
+      <button class="btn primary hear" id="hear" type="button" hidden>Tap to hear them</button>
+      <div class="call-bar">
+        <button class="btn primary" id="call-answer" type="button" hidden>Answer with palm</button>
+        <button class="btn ghost" id="call-presence" type="button" hidden title="Ask them to scan their palm again">Verify it's them</button>
+        <button class="btn ghost" id="call-rec" type="button" hidden title="Ask the other person to agree to a recording">Record</button>
+        <button class="btn danger" id="call-end" type="button">End</button>
+      </div>
+      <div class="call-meta">
+        <div class="call-secret" id="call-secret" title="Your secret avatar: this screen is from your own Palmwire"></div>
+        <p class="call-note" id="call-note"></p>
+      </div>
+    </div>
   </div>
 
   <svg width="0" height="0" style="position:absolute">

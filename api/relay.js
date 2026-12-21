@@ -3,7 +3,7 @@ import { createRelay } from '../src/relay.js';
 // Vercel sends every /api/* request here (see vercel.json).
 const env = process.env;
 const relay = createRelay({
-  issuer: (env.VEYNS_ISSUER || 'https://sandbox.id.veyns.io').replace(/\/$/, ''),
+  issuer: (env.VEYNS_ISSUER || 'https://uae.id.veyns.io').replace(/\/$/, ''),
   clientId: env.VEYNS_CLIENT_ID || '',
   backendSecret: env.VEYNS_BACKEND_SECRET || '',
 });

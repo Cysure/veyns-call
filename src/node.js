@@ -2,6 +2,7 @@ import http from 'node:http';
 import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
+import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import Hyperswarm from 'hyperswarm';
 import { WebSocketServer } from 'ws';
@@ -11,6 +12,7 @@ import { createPalmVerifier, createPalmRequester, humanOf, HttpError } from './p
 import { createRelayRequester } from './relay.js';
 import { enrollAction, makeCard, verifyCard, cardView, checkProfile, HANDLE, normalizeHandle } from './identity.js';
 import { inviteAction, callAction, answerAction, presenceAction, connectAction, CALL_SCAN_SECONDS, PRESENCE_SECONDS } from './actions.js';
+import { createRecorder, findWhisper } from './recorder.js';
 
 /**
  * One person's Veyns Call node. It holds their keys, talks to peers over Hyperswarm
@@ -38,7 +40,7 @@ const inviteMac = (secret, transcriptHash) => crypto.createHmac('sha256', secret
 export async function startNode(options) {
   const {
     name = 'node', port = 7101, dataDir = `data/${name}`,
-    issuer, clientId, backendSecret, relay, simulated = false, bootstrap, fetchImpl = fetch, log = () => {},
+    issuer, clientId, tokenAlg = 'ES256', backendSecret, relay, simulated = false, bootstrap, fetchImpl = fetch, log = () => {},
   } = options;
 
   fs.mkdirSync(dataDir, { recursive: true });
@@ -50,7 +52,7 @@ export async function startNode(options) {
     fs.renameSync(`${file}.tmp`, file);
   };
 
-  const verifier = createPalmVerifier({ trusted: new Map([[issuer, clientId]]), fetchImpl });
+  const verifier = createPalmVerifier({ trusted: new Map([[issuer, clientId]]), alg: tokenAlg, fetchImpl });
   // With a relay, the Veyns backend secret stays on the relay; the node only verifies.
   const requester = relay
     ? createRelayRequester({ relay: relay.replace(/\/$/, ''), fetchImpl })
@@ -76,6 +78,13 @@ export async function startNode(options) {
     log(`[${name}] ${kind}: ${text}`);
   }
   const contactName = id => store.contacts[id]?.card.name || `${id.slice(0, 8)}…`;
+
+  /* -------------------------------------------------------- recordings */
+
+  // Recordings and transcripts live only in this node's data folder. They are never sent to
+  // the peer, the relay or Veyns. A call is recorded only after both people have agreed.
+  store.recordings ??= [];
+  const recorder = createRecorder({ dataDir, list: store.recordings, save: () => save(), onChange: () => push(), log: text => log(`[${name}] ${text}`) });
 
   /* ------------------------------------------------------------- palm */
 
@@ -432,6 +441,9 @@ export async function startNode(options) {
     if (c.scanId) cancelScan(c.scanId);
     clearTimeout(c.ringTimer);
     clearTimeout(c.presence?.timer);
+    clearTimeout(c.recording?.timer);
+    if (c.recording?.state === 'on') recorder.stop();
+    c.recording = null;
     c.state = 'ended';
     c.endedAt = now();
     c.endReason = reason;
@@ -538,14 +550,52 @@ export async function startNode(options) {
     async 'presence?'(ch, { callId, nonce }) {
       const c = liveCall();
       if (!c || c.id !== callId || c.peerId !== ch.peerId || typeof nonce !== 'string') return;
+      c.askedMe = { nonce, status: 'scanning' };
       event('info', `${contactName(ch.peerId)} asked you to confirm with your palm that it is still you.`);
       const s = scan('presence', presenceAction({ callId, nonce, from: ch.peerId, to: myId() }), {
         onApproved: proof => {
-          if (call === c && c.state === 'live') channels.get(c.peerId)?.send({ t: 'presence', callId, nonce, palm: proof });
+          if (call !== c || c.state !== 'live') return;
+          channels.get(c.peerId)?.send({ t: 'presence', callId, nonce, palm: proof });
+          // Sent; it counts once their side has checked the proof and says so.
+          if (c.askedMe?.nonce === nonce) c.askedMe.status = 'sent';
+          push();
         },
+        onFailed: () => { if (c.askedMe?.nonce === nonce) { c.askedMe = null; push(); } },
       });
       c.presenceScan = s.id;
       push();
+    },
+
+    /** The other person asks to record. Nothing is recorded until this person says yes. */
+    async 'rec?'(ch, { callId, nonce, transcribe }) {
+      const c = liveCall();
+      if (!c || c.id !== callId || c.peerId !== ch.peerId || typeof nonce !== 'string') return;
+      if (c.recording?.state === 'on') return;
+      c.recording = { state: 'asked', by: 'them', nonce, transcribe: transcribe === true, at: now() };
+      event('info', `${contactName(ch.peerId)} asked to record${transcribe === true ? ' and transcribe' : ''} this call.`);
+    },
+    async 'rec-ok'(ch, { callId, nonce, transcribe }) {
+      const c = liveCall();
+      if (!c || c.id !== callId || c.peerId !== ch.peerId || c.recording?.state !== 'asking' || c.recording.nonce !== nonce) return;
+      clearTimeout(c.recording.timer);
+      // A transcript needs both: it was asked for, and the other person agreed to it.
+      recordingOn(c, c.recording.transcribe && transcribe === true);
+    },
+    async 'rec-no'(ch, { callId, nonce }) {
+      const c = liveCall();
+      if (!c || c.id !== callId || c.peerId !== ch.peerId || c.recording?.nonce !== nonce) return;
+      clearTimeout(c.recording.timer);
+      c.recording = null;
+      event('info', `${contactName(ch.peerId)} said no to recording. Nothing was recorded.`);
+    },
+    async 'rec-stop'(ch, { callId }) {
+      const c = liveCall();
+      if (!c || c.id !== callId || c.peerId !== ch.peerId || !c.recording) return;
+      clearTimeout(c.recording.timer);
+      const was = c.recording.state;
+      c.recording = null;
+      if (was === 'on') { recorder.stop(); event('info', `${contactName(ch.peerId)} stopped the recording. Your copy is saved on this computer.`); }
+      else push();
     },
 
     async presence(ch, { callId, nonce, palm }) {
@@ -558,7 +608,19 @@ export async function startNode(options) {
       }
       clearTimeout(c.presence.timer);
       c.presence = null;
+      c.checkedThem = now();
+      // Tell them their proof was accepted, so both screens show the same result.
+      ch.send({ t: 'presence-ok', callId, nonce, at: c.checkedThem });
       event('ok', `${contactName(ch.peerId)} re-confirmed with their palm.`);
+    },
+
+    /** The other side checked my palm proof and accepted it. */
+    async 'presence-ok'(ch, { callId, nonce }) {
+      const c = liveCall();
+      if (!c || c.id !== callId || c.peerId !== ch.peerId || c.askedMe?.nonce !== nonce) return;
+      c.askedMe = null;
+      c.checkedMe = now();
+      event('ok', `${contactName(ch.peerId)} confirmed your palm. They can see you are verified.`);
     },
   };
 
@@ -592,6 +654,51 @@ export async function startNode(options) {
     }, PRESENCE_SECONDS * 1000);
     channels.get(c.peerId)?.send({ t: 'presence?', callId: id, nonce });
     event('info', `Asked ${contactName(c.peerId)} to re-confirm with their palm.`);
+  }
+
+  function recordingOn(c, transcribe) {
+    c.recording = { state: 'on', since: now(), transcribe, id: recorder.start({ callId: c.id, me: store.card?.name, peer: contactName(c.peerId), transcribe }).id };
+    event('ok', transcribe
+      ? `Recording and transcribing this call with ${contactName(c.peerId)}. You both agreed to both. Each of you keeps your own copy, only on your own computer.`
+      : `Recording this call with ${contactName(c.peerId)}, without a transcript. You both agreed. Each of you keeps your own copy, only on your own computer.`);
+  }
+
+  function askToRecord(id, transcribe) {
+    const c = liveCall();
+    if (!c || c.id !== id) throw new HttpError(409, 'No live call.');
+    if (c.recording) throw new HttpError(409, c.recording.state === 'on' ? 'Already recording.' : 'A recording request is already open.');
+    const nonce = randomId(12);
+    c.recording = { state: 'asking', by: 'me', nonce, transcribe, at: now() };
+    c.recording.timer = setTimeout(() => {
+      if (call === c && c.recording?.nonce === nonce && c.recording.state === 'asking') {
+        c.recording = null;
+        event('info', `${contactName(c.peerId)} did not answer the recording request. Nothing was recorded.`);
+      }
+    }, 60_000);
+    channels.get(c.peerId)?.send({ t: 'rec?', callId: id, nonce, transcribe });
+    event('info', `Asked ${contactName(c.peerId)} if you can record${transcribe ? ' and transcribe' : ''} this call.`);
+  }
+
+  function answerRecording(id, allow, transcribe) {
+    const c = liveCall();
+    if (!c || c.id !== id || c.recording?.state !== 'asked') throw new HttpError(409, 'No recording request to answer.');
+    const { nonce } = c.recording;
+    // Agreeing to a recording is not agreeing to a transcript: that is its own yes.
+    const text = allow && c.recording.transcribe && transcribe === true;
+    channels.get(c.peerId)?.send({ t: allow ? 'rec-ok' : 'rec-no', callId: id, nonce, transcribe: text });
+    if (allow) recordingOn(c, text);
+    else { c.recording = null; event('info', 'You said no to recording. Nothing was recorded.'); }
+  }
+
+  function stopRecording(id) {
+    const c = liveCall();
+    if (!c || c.id !== id || !c.recording) return;
+    clearTimeout(c.recording.timer);
+    const was = c.recording.state;
+    c.recording = null;
+    channels.get(c.peerId)?.send({ t: 'rec-stop', callId: id });
+    if (was === 'on') { recorder.stop(); event('info', 'Recording stopped and saved on this computer.'); }
+    else push();
   }
 
   function onMedia(ch, chunk) {
@@ -637,7 +744,12 @@ export async function startNode(options) {
         id: call.id, peer: cardView(store.contacts[call.peerId]?.card), direction: call.direction, state: call.state,
         video: call.offer.video, createdAt: call.createdAt, liveAt: call.liveAt ?? null, endReason: call.endReason ?? null,
         presence: call.presence ? { deadline: call.presence.deadline } : null, proofs: call.proofs,
+        checkedThem: call.checkedThem ?? null, checkedMe: call.checkedMe ?? null,
+        askedMe: call.askedMe ? { status: call.askedMe.status } : null,
+        recording: call.recording ? { state: call.recording.state, since: call.recording.since ?? null, id: call.recording.id ?? null, transcribe: Boolean(call.recording.transcribe) } : null,
       },
+      recordings: store.recordings.slice(0, 50).map(r => ({ ...r })),
+      transcriber: findWhisper().ready,
       history: store.history.slice(0, 20).map(h => ({ ...h, peer: contactName(h.peerId) })),
       events: store.events.slice(0, 40),
     };
@@ -657,7 +769,9 @@ export async function startNode(options) {
       const claims = await verifier.verifyToken(body.token);
       if (claims.nonce !== pending.value) throw new HttpError(401, 'That sign-in did not start here.');
       if (claims.veyns_intent !== 'login') throw new HttpError(401, 'That token is not a sign-in.');
-      if (!(claims.amr || []).includes('veyns:palm')) throw new HttpError(401, 'Veyns Call needs palm sign-in.');
+      // Sign-in happens in the browser (Veyns passkey) or with a palm scan. Every call, invite and
+      // connection after this still needs a fresh palm approval on the person's phone.
+      if (!(claims.amr || []).some(m => m === 'veyns:palm' || m === 'veyns:browser')) throw new HttpError(401, 'Sign in with Veyns to continue.');
       if (typeof claims.auth_time !== 'number' || claims.auth_time < now() - 300) throw new HttpError(401, 'That sign-in is too old.');
       if (store.card && humanOf(claims.sub, clientId) !== store.human) throw new HttpError(409, 'This node already belongs to a different palm.');
       store.human = humanOf(claims.sub, clientId);
@@ -757,6 +871,20 @@ export async function startNode(options) {
     'POST /api/calls/hangup': ({ body }) => { if (call?.id === body.id) endCall('you hung up', { notify: true }); return view(); },
     'POST /api/calls/presence': ({ body }) => { checkPresence(body.id); return view(); },
     'POST /api/scans/cancel': ({ body }) => { cancelScan(body.id); return view(); },
+
+    'POST /api/calls/record': ({ body }) => { askToRecord(body.id, body.transcribe === true); return view(); },
+    'POST /api/calls/record/answer': ({ body }) => { answerRecording(body.id, body.allow === true, body.transcribe === true); return view(); },
+    'POST /api/calls/record/stop': ({ body }) => { stopRecording(body.id); return view(); },
+    'POST /api/recordings/transcript': ({ body }) => recorder.transcript(String(body.id)) ?? { lines: [] },
+    'POST /api/recordings/retry': ({ body }) => { recorder.retry(String(body.id)); return view(); },
+    'POST /api/recordings/delete': ({ body }) => { recorder.remove(String(body.id)); return view(); },
+    'POST /api/recordings/reveal': ({ body }) => {
+      const dir = recorder.folder(String(body.id || ''));
+      const opener = process.platform === 'win32' ? 'explorer.exe' : process.platform === 'darwin' ? 'open' : 'xdg-open';
+      // Phones have no file browser to open: ignore a missing opener instead of crashing.
+      spawn(opener, [dir], { detached: true, stdio: 'ignore' }).on('error', () => {}).unref();
+      return { ok: true };
+    },
   };
 
   const types = { '.html': 'text/html; charset=utf-8', '.js': 'text/javascript', '.css': 'text/css', '.svg': 'image/svg+xml', '.png': 'image/png' };
@@ -770,6 +898,33 @@ export async function startNode(options) {
     // DNS rebinding guard: a hostile site that points its own name at 127.0.0.1 gets nothing.
     if (![`localhost:${port}`, `127.0.0.1:${port}`].includes(req.headers.host)) { res.writeHead(421); return res.end(); }
     const url = new URL(req.url, `http://localhost:${port}`);
+    // Recording audio from this node's own page: raw PCM, written straight to this computer's disk.
+    if (req.method === 'POST' && url.pathname === '/api/rec/pcm') {
+      if (!localOrigin(req.headers.origin)) { res.writeHead(403); return res.end(); }
+      const c = liveCall();
+      const ok = c?.recording?.state === 'on' && url.searchParams.get('id') === c.recording.id;
+      const parts = [];
+      let size = 0;
+      for await (const chunk of req) { size += chunk.length; if (size > 2 * 1024 * 1024) break; parts.push(chunk); }
+      const wrote = ok && size <= 2 * 1024 * 1024 && recorder.write(Buffer.concat(parts));
+      res.writeHead(wrote ? 204 : 409);
+      return res.end();
+    }
+    const fileMatch = /^\/api\/recordings\/([\w-]+)\/(audio\.wav|transcript\.txt)$/.exec(url.pathname);
+    if (req.method === 'GET' && fileMatch) {
+      // Only this node's own page: another site could otherwise embed a recording in an <audio> tag.
+      const site = req.headers['sec-fetch-site'];
+      if (!localOrigin(req.headers.origin) || (site && !['same-origin', 'none'].includes(site))) { res.writeHead(403); return res.end(); }
+      const filePath = recorder.file(fileMatch[1], fileMatch[2]);
+      if (!filePath || !fs.existsSync(filePath)) { res.writeHead(404); return res.end(); }
+      const download = url.searchParams.has('download');
+      res.writeHead(200, {
+        'content-type': fileMatch[2].endsWith('.wav') ? 'audio/wav' : 'text/plain; charset=utf-8',
+        'content-length': fs.statSync(filePath).size, 'cache-control': 'no-store',
+        ...(download ? { 'content-disposition': `attachment; filename="palmwire-${fileMatch[1]}-${fileMatch[2]}"` } : {}),
+      });
+      return fs.createReadStream(filePath).pipe(res);
+    }
     const route = routes[`${req.method} ${url.pathname}`];
     if (route) {
       // Only this node's own page may drive it.

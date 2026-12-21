@@ -1,0 +1,34 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Palmwire</title>
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<style>
+  html, body { height: 100%; margin: 0; background: #000; color: #fff; font: 15px/1.5 system-ui, "Segoe UI", sans-serif; }
+  main { height: 100%; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 22px; text-align: center; padding: 0 24px; }
+  img { width: 220px; }
+  .dot { width: 22px; height: 22px; border-radius: 50%; border: 2px solid #ffffff33; border-top-color: #fff; animation: spin 0.9s linear infinite; }
+  @keyframes spin { to { transform: rotate(360deg); } }
+  p { margin: 0; color: #ffffffb3; max-width: 440px; }
+  p.err { color: #fff; }
+  .hide { display: none; }
+</style>
+</head>
+<body>
+<main>
+  <img src="palmwire-white.png" alt="Palmwire">
+  <div class="dot" id="dot"></div>
+  <p id="msg">Starting Palmwire…</p>
+</main>
+<script>
+  // The app shell calls this when the engine cannot start.
+  window.palmwireProblem = text => {
+    document.getElementById('dot').classList.add('hide');
+    const m = document.getElementById('msg');
+    m.textContent = text;
+    m.className = 'err';
+  };
+</script>
+</body>
+</html>

@@ -180,3 +180,199 @@ label { display: block; font-size: 13px; color: var(--mute); }
 .brand .lockup { width: auto; height: 22px; }
 .brand .product { font-weight: 500; color: var(--mute); padding-left: 10px; margin-left: 2px; border-left: 1px solid var(--line); line-height: 22px; }
 .palm-mark img { width: 76px; height: auto; }
+
+/* Old Human Call mark, no longer used. */
+.brand .hc-mark { width: 30px; height: 30px; border-radius: 9px; }
+.brand .hc-name { font-weight: 700; font-size: 17px; letter-spacing: -.01em; color: #fff; }
+.palm-mark.hc { background: none; box-shadow: 0 20px 70px #3b5bff55; }
+.palm-mark.hc img { width: 120px; height: 120px; border-radius: 34px; }
+
+/* recording */
+.rec-ask { position: absolute; left: 50%; top: 50%; transform: translate(-50%, -50%); width: min(420px, calc(100% - 32px)); background: var(--card); border: 1px solid var(--line); border-radius: 18px; padding: 18px; display: grid; gap: 12px; text-align: center; box-shadow: 0 20px 60px #000a; z-index: 2; }
+.rec-pill { position: absolute; top: 18px; left: 50%; transform: translateX(-50%); display: inline-flex; align-items: center; gap: 8px; padding: 7px 14px; border-radius: 99px; background: #2a0d12e6; border: 1px solid #ff5d6c70; color: #ffd6da; font-size: 13px; font-weight: 600; font-variant-numeric: tabular-nums; }
+.rec-pill.wait { background: #0b0d17e6; border-color: var(--line); color: var(--mute); }
+.rec-dot { width: 9px; height: 9px; border-radius: 50%; background: var(--bad); box-shadow: 0 0 0 4px #ff5d6c30; animation: recblink 1.2s ease-in-out infinite; }
+.rec-pill.wait .rec-dot { background: var(--mute); box-shadow: none; animation: none; }
+@keyframes recblink { 50% { opacity: .35; } }
+#call-rec.on { border-color: #ff5d6c80; color: #ffb3ba; }
+.recs { grid-column: span 12; }
+.recs-list { display: grid; gap: 10px; margin-top: 12px; }
+.rec-item { border: 1px solid var(--line); border-radius: 14px; padding: 12px 14px; display: grid; gap: 10px; list-style: none; }
+.rec-top { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+.rec-top .grow { flex: 1; min-width: 160px; }
+.rec-top b { display: block; }
+.rec-status { font-size: 12px; padding: 3px 9px; border-radius: 99px; border: 1px solid var(--line); color: var(--mute); }
+.rec-status.done { color: var(--ok); border-color: #3ddc9750; }
+.rec-status.bad { color: #ffb3ba; border-color: #ff5d6c50; }
+.rec-item audio { width: 100%; height: 36px; }
+.transcript { max-height: 260px; overflow: auto; background: var(--bg2); border-radius: 10px; padding: 10px 12px; font-size: 13.5px; display: grid; gap: 6px; }
+.transcript p { display: grid; grid-template-columns: 46px 70px 1fr; gap: 8px; }
+.transcript time { color: var(--mute); font-variant-numeric: tabular-nums; }
+.transcript .who-me { color: var(--cyan); font-weight: 600; }
+.transcript .who-them { color: var(--violet); font-weight: 600; filter: brightness(1.4); }
+.transcript .who-both { color: var(--mute); font-weight: 600; }
+.link { background: none; border: 0; color: var(--cyan); cursor: pointer; font: inherit; padding: 0; }
+.link.small { font-size: 13px; }
+@media (max-width: 480px) { .transcript p { grid-template-columns: 40px 1fr; } .transcript p span:last-child { grid-column: 1 / -1; } }
+
+.rec-menu { position: absolute; left: 50%; bottom: 96px; transform: translateX(-50%); width: min(320px, calc(100% - 32px)); background: var(--card); border: 1px solid var(--line); border-radius: 16px; padding: 14px; display: grid; gap: 8px; text-align: center; box-shadow: 0 20px 60px #000a; z-index: 3; }
+.rec-menu .fine, .rec-ask .fine { font-size: 12px; color: var(--mute); }
+.rec-ask .row { flex-wrap: wrap; gap: 8px; }
+.rec-item .rec-tag { font-size: 12px; color: var(--mute); }
+
+/* Palmwire brand: the voice-wave wordmark, white on the dark app. */
+.brand .pw-logo { height: 30px; width: auto; display: block; }
+.palm-mark.pw { background: none; box-shadow: none; width: auto; height: auto; }
+.palm-mark.pw img { width: 112px; height: auto; border-radius: 0; filter: drop-shadow(0 16px 40px #18c8ff40); }
+
+/* ------------------------------------------------------------------
+   Palmwire look, the same as the website: black and white that swaps
+   with the theme. Dark is the default; the sun/moon button switches to
+   white and the choice is remembered on this computer. Only status
+   colours keep their colour (verified green, blocked red, waiting amber).
+   ------------------------------------------------------------------ */
+:root, [data-theme="dark"] {
+  color-scheme: dark;
+  --paper: #0b0b0b; --bg: #0b0b0b; --bg2: #111111; --card: #141414; --card-2: #1a1a1a;
+  --line: #2a2a2a; --hair: rgba(255, 255, 255, .09); --ink: #f5f5f5; --mute: #a3a3a3;
+  --violet: #f5f5f5; --cyan: #f5f5f5; --grad: #f5f5f5;
+  --ok: #3ee08a; --bad: #f05252; --warn: #fbb315;
+  --dot: rgba(255, 255, 255, .08);
+  --soft: 0 1px 2px rgba(0, 0, 0, .5), 0 18px 40px -20px rgba(0, 0, 0, .8);
+  --veil: rgba(0, 0, 0, .72);
+}
+[data-theme="light"] {
+  color-scheme: light;
+  --paper: #ffffff; --bg: #f6f6f4; --bg2: #efefec; --card: #ffffff; --card-2: #f6f6f4;
+  --line: #e4e4e0; --hair: rgba(0, 0, 0, .09); --ink: #0b0b0b; --mute: #5c5c5c;
+  --violet: #0b0b0b; --cyan: #0b0b0b; --grad: #0b0b0b;
+  --ok: #0fae68; --bad: #dc2626; --warn: #c98a00;
+  --dot: rgba(0, 0, 0, .10);
+  --soft: 0 1px 2px rgba(0, 0, 0, .05), 0 14px 34px -18px rgba(0, 0, 0, .18);
+  --veil: rgba(246, 246, 244, .78);
+}
+body {
+  background: var(--bg) radial-gradient(var(--dot) 1px, transparent 1.2px) 0 0 / 22px 22px fixed;
+  color: var(--ink); transition: background-color .3s, color .3s;
+}
+a, .link, .eyebrow { color: var(--ink); }
+.eyebrow { opacity: .7; }
+.card { background: var(--card); border: 1px solid var(--hair); box-shadow: var(--soft); }
+.btn { color: var(--ink); background: var(--card); }
+.btn.primary { background: var(--ink); color: var(--paper); box-shadow: var(--soft); }
+.btn.ghost { background: transparent; border: 1px solid var(--line); color: var(--ink); }
+.btn.danger { background: var(--bad); color: #fff; }
+input, textarea, select { background: var(--card-2) !important; color: var(--ink) !important; border-color: var(--line) !important; }
+input:focus { outline: 2px solid color-mix(in srgb, var(--ink) 40%, transparent); }
+.pq-chip { background: var(--card); border-color: var(--hair); color: var(--mute); }
+.sim-banner { background: color-mix(in srgb, var(--warn) 14%, var(--bg)); color: var(--warn); border-color: color-mix(in srgb, var(--warn) 35%, transparent); }
+.badge.ok { background: color-mix(in srgb, var(--ok) 12%, transparent); }
+.contact .dot { background: var(--line); }
+.invite-item code { background: var(--card-2); }
+.events li { border-bottom-color: var(--hair); }
+.events .k-info::before { color: var(--mute); }
+.events li.blocked { color: var(--bad); }
+.avatar.xl, .secret-img { box-shadow: 0 0 0 4px var(--hair), var(--soft); }
+.pad { border-color: var(--line); background: repeating-linear-gradient(45deg, var(--card-2), var(--card-2) 12px, var(--bg2) 12px, var(--bg2) 24px); }
+.meter span { background: var(--ink); }
+
+/* palm sheet and scanner */
+.sheet { background: var(--veil); }
+.sheet-card { background: var(--card); border-color: var(--hair); box-shadow: var(--soft); }
+.scanner { color: var(--ink); background: var(--bg2); border-color: var(--line); }
+.beam { background: linear-gradient(90deg, transparent, var(--ok), transparent); box-shadow: 0 0 14px var(--ok); }
+
+/* call screen */
+.call { background: var(--bg) radial-gradient(var(--dot) 1px, transparent 1.2px) 0 0 / 22px 22px; }
+.call video#local { border-color: var(--line); }
+.call.live.has-video .call-peer h2, .call.live.has-video .call-peer p { color: #fff; }
+.proof { background: var(--card); border-color: var(--hair); }
+.proof.ok { border-color: color-mix(in srgb, var(--ok) 45%, transparent); }
+.rec-ask, .rec-menu { background: var(--card); border-color: var(--hair); box-shadow: var(--soft); }
+.rec-pill { background: color-mix(in srgb, var(--bad) 14%, var(--card)); border-color: color-mix(in srgb, var(--bad) 45%, transparent); color: var(--ink); }
+.rec-pill.wait { background: var(--card); border-color: var(--line); color: var(--mute); }
+#call-rec.on { border-color: var(--bad); color: var(--bad); }
+.rec-item { border-color: var(--hair); }
+.rec-status.bad { color: var(--bad); border-color: color-mix(in srgb, var(--bad) 45%, transparent); }
+.transcript { background: var(--card-2); }
+.transcript .who-me, .transcript .who-them { color: var(--ink); filter: none; }
+.transcript .who-them { opacity: .7; }
+
+/* logo: black wordmark on white, white wordmark on black, coloured waves either way */
+.brand .pw-logo.lg-light { display: none; }
+[data-theme="light"] .brand .pw-logo.lg-light { display: block; }
+[data-theme="light"] .brand .pw-logo.lg-dark { display: none; }
+.palm-mark.pw img { filter: none; }
+.top-right { display: flex; align-items: center; gap: 10px; }
+.theme-btn { width: 36px; height: 36px; border-radius: 50%; border: 1px solid var(--line); background: var(--card); color: var(--ink); display: grid; place-items: center; cursor: pointer; padding: 0; box-shadow: var(--soft); }
+.theme-btn svg { width: 17px; height: 17px; fill: none; stroke: currentColor; stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round; }
+.theme-btn .i-sun { display: none; }
+[data-theme="light"] .theme-btn .i-sun { display: block; }
+[data-theme="light"] .theme-btn .i-moon { display: none; }
+.contact { background: var(--card-2); border-color: var(--hair); }
+.btn .ic { width: 18px; height: 18px; fill: none; stroke: currentColor; stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round; }
+.secret-toggle { border-color: var(--line); color: var(--mute); }
+/* Voice icon in black and white too: white on the dark app, black on the white one. */
+.palm-mark.pw img { filter: brightness(0) invert(1); }
+[data-theme="light"] .palm-mark.pw img { filter: brightness(0); }
+/* Sign-in screen, worded and styled like the website hero. */
+.hero .kicker { display: inline-block; width: fit-content; margin: 0 auto; font: 500 11px/1 ui-monospace, "SFMono-Regular", Consolas, monospace; letter-spacing: .16em; text-transform: uppercase; color: var(--ink); border: 1px solid var(--line); background: var(--card); border-radius: 99px; padding: 8px 14px; box-shadow: var(--soft); }
+.hero h1 { font-size: clamp(30px, 4.6vw, 52px); line-height: 1.06; letter-spacing: -.035em; white-space: nowrap; }
+.hero .chips { list-style: none; margin: 0; padding: 0; display: flex; gap: 8px; justify-content: center; flex-wrap: wrap; }
+.hero .chips li { display: inline-flex; align-items: center; gap: 7px; font-size: 13px; font-weight: 600; padding: 7px 13px; border-radius: 99px; border: 1px solid var(--line); background: var(--card); color: var(--ink); }
+.hero .chips li::before { content: ""; width: 6px; height: 6px; border-radius: 50%; background: var(--mute); }
+.hero .chips li.chip-on { background: var(--ink); color: var(--paper); border-color: var(--ink); }
+.hero .chips li.chip-on::before { background: var(--ok); }
+.hero .fine { font-size: 12.5px; color: var(--mute); }
+@media (max-width: 420px) { .hero h1 { font-size: clamp(21px, 7.2vw, 32px); } }
+
+/* Palm verified: always on during a call, and shown on both screens after a re-check. */
+.vbadges { display: flex; gap: 6px; flex-wrap: wrap; justify-content: inherit; }
+.call-peer .vbadges { justify-content: center; }
+.call.live .call-peer .vbadges { justify-content: flex-start; }
+.vbadge { display: inline-flex; align-items: center; gap: 5px; font-size: 12px; font-weight: 600; padding: 4px 10px 4px 7px; border-radius: 99px;
+  color: var(--ok); background: color-mix(in srgb, var(--ok) 14%, transparent); border: 1px solid color-mix(in srgb, var(--ok) 45%, transparent); }
+.vbadge.self { font-weight: 500; opacity: .85; }
+.vbadge svg { width: 14px; height: 14px; fill: none; stroke: currentColor; stroke-width: 2.2; stroke-linecap: round; stroke-linejoin: round; }
+.avatar.verified { box-shadow: 0 0 0 3px var(--ok), 0 0 18px color-mix(in srgb, var(--ok) 55%, transparent) !important; }
+.vbanner { position: absolute; left: 50%; top: 18px; transform: translateX(-50%); z-index: 5; display: flex; align-items: center; gap: 10px;
+  max-width: calc(100% - 32px); padding: 12px 18px; border-radius: 14px; font-size: 14px; font-weight: 600; background: var(--card, #111); color: var(--text, #fff);
+  border: 1px solid var(--hair, #333); box-shadow: 0 12px 40px #0006; animation: vb-in .25s ease-out; }
+.vbanner.ok { border-color: var(--ok); color: var(--ok); }
+.vbanner.wait { border-color: var(--warn, #fbb315); }
+.vbanner .vb-ic { display: grid; place-items: center; width: 22px; height: 22px; border-radius: 50%; background: var(--ok); color: #000; font-size: 13px; }
+.vbanner.wait .vb-ic { background: none; width: 10px; height: 10px; border: 2px solid var(--warn, #fbb315); border-top-color: transparent; animation: vb-spin 1s linear infinite; }
+.call.live .vbanner { top: auto; bottom: 160px; }
+@keyframes vb-in { from { opacity: 0; transform: translate(-50%, -6px); } }
+@keyframes vb-spin { to { transform: rotate(360deg); } }
+
+/* Bottom of the call: badges, banner, buttons and note stack in one column, so they
+   can never run into each other on a small screen. Buttons stay solid over video. */
+.call-foot { position: absolute; left: 0; right: 0; bottom: 0; z-index: 4; display: flex; flex-direction: column; align-items: center; gap: 12px;
+  padding: 24px 14px max(12px, env(safe-area-inset-bottom)); background: linear-gradient(to top, #000c, #0006 60%, transparent); }
+.call-foot .call-proofs, .call-foot .call-bar, .call-foot .call-note, .call-foot .vbanner { position: static; transform: none; width: auto; }
+.call-foot .call-proofs { max-width: 100%; }
+.call-foot .vbanner { max-width: 100%; animation: none; }
+.call-foot .call-bar { padding: 0; width: 100%; max-width: 560px; }
+.call-foot .call-note { color: #ffffffb0; }
+.call-foot .call-bar .btn { color: #fff; background: #16161ae6; border: 1px solid #ffffff38; min-height: 46px; }
+.call-foot .call-bar .btn.primary { background: var(--ok); border-color: var(--ok); color: #04130b; }
+.call-foot .call-bar .btn.danger { background: var(--bad); border-color: var(--bad); }
+.call-foot .call-bar .btn.on { border-color: var(--bad); color: #ffb4b4; }
+@media (max-width: 560px) {
+  .call-foot .call-bar { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
+  .call-foot .call-bar .btn { width: 100%; padding: 0 10px; font-size: 14px; }
+  .call-foot .call-bar .btn.danger, .call-foot .call-bar .btn.primary { grid-column: 1 / -1; }
+  .call-foot .call-proofs .proof { font-size: 11px; padding: 5px 8px; }
+  .call-foot .vbanner { font-size: 13px; padding: 10px 14px; }
+}
+.rec-menu, .rec-ask { z-index: 6; }
+.rec-menu { bottom: 190px; }
+
+/* The REC pill and the secret avatar live in the bottom stack too, so nothing covers the video preview. */
+.call-foot .rec-pill { position: static; transform: none; }
+.call-meta { display: flex; align-items: center; gap: 10px; max-width: 560px; width: 100%; justify-content: center; }
+.call-foot .call-secret { position: static; flex: none; width: 34px; height: 34px; }
+.call-foot .call-meta .call-note { text-align: left; margin: 0; }
+.call-foot .hear { align-self: center; padding: 12px 22px; font-weight: 600; }
+.call-foot .hear[hidden] { display: none; }
