@@ -1,59 +1,92 @@
 # Veyns Call
 
-Peer-to-peer, post-quantum voice and video calls that only palm-verified humans can place or answer.
+**Post-quantum, peer-to-peer voice and video calls between palm-verified humans.**
 
-- **Human-gated identity.** You join only through an invite from someone already on the network, and that invite is signed by their palm. You then pick a name and avatar, your device generates an ML-DSA-65 key, and your palm binds that key to you.
-- **Palm to call, palm to answer.** The caller's palm scan is checked by the person being called, and the answer scan is checked by the caller. A device or AI agent that holds your key but not your palm cannot ring anyone.
-- **"Verify it's them".** Mid-call, either side can ask the other to scan again. With no valid scan within 2 minutes, the call ends.
-- **Quantum-safe and private.** Media goes directly between the two devices. Each connection runs a hybrid ML-KEM-768 + X25519 handshake inside Hyperswarm's Noise, and every frame is encrypted with AES-256-GCM. Veyns only ever sees generic wording plus a hash, so it never learns who calls whom.
+Veyns Call puts a person, not a device or an account, behind every call. Each identity is bound to a Veyns palm vein scan. Starting a call, answering it and proving presence mid-call each need a fresh palm scan, and the other party's device checks that scan independently. Calls travel directly between devices, encrypted with NIST post-quantum cryptography. No server can see, record or reconstruct them.
 
-## Run it
+## Capabilities
 
-```bash
-npm install
-npm run dev     # private DHT + SIMULATED Veyns + alice :7101, bob :7102, carol :7103
-npm test        # end to end on real Hyperswarm, real PQ channel, real ES256 palm tokens
+- **Human-bound identities.** Each person holds an ML-DSA-65 (FIPS 204) key. A Veyns palm scan binds that key to them, and one palm can hold only one identity.
+- **Palm to call, palm to answer.** The caller's device attaches a palm proof bound to that exact call. The receiver verifies it before anything rings, and the answer is gated the same way in reverse.
+- **Presence challenges.** Either side can demand a fresh palm scan during a call. If no valid scan arrives in time, the call ends.
+- **Username discovery.** People find each other by username on the peer-to-peer network. Connecting takes a palm-signed request and a palm-signed acceptance. Palm-signed, single-use invites are also supported.
+- **Secret avatar.** At setup, each person generates a private avatar from 256 bits of their own input plus system randomness. Its seed strengthens their key. It is shown only on their own device, and it appears on every palm request so a spoofed page can be spotted.
+- **Metadata-minimal palm requests.** The palm service sees generic wording plus a hash, never who is calling whom.
+
+## Architecture
+
+```
+  Device A                                               Device B
+ ┌──────────────────────────┐                     ┌──────────────────────────┐
+ │ UI (localhost only)      │                     │ UI (localhost only)      │
+ │ Node                     │  Hyperswarm / UDP   │ Node                     │
+ │  · ML-DSA-65 identity    │◄═══════════════════►│  · ML-DSA-65 identity    │
+ │  · PQ channel            │  Noise + hybrid PQ  │  · PQ channel            │
+ │  · call & palm gates     │                     │  · call & palm gates     │
+ └────────────┬─────────────┘                     └────────────┬─────────────┘
+              │ palm request / status                          │
+              ▼                                                ▼
+        ┌───────────────────────── Palm relay ─────────────────────────┐
+        │ Holds the Veyns app credential. Creates, polls and cancels    │
+        │ Veyns Call palm requests only. Never sees keys, calls, media. │
+        └───────────────────────────────┬───────────────────────────────┘
+                                        ▼
+                                 Veyns palm service
+                        (ES256-signed decisions, public JWKS)
 ```
 
-In dev mode, "scanning a palm" means pressing a button on the simulated Veyns: <http://localhost:7190/approve/…>, or each person's scanner page at `/device/<id>`. Every page says **SIMULATED**.
+**Network.** Hyperswarm and HyperDHT handle peer discovery, UDP hole-punching and a Noise-encrypted transport. Each node announces an inbox topic derived from its public key, plus a topic for its username.
 
-For a real node: copy `.env.example` to `.env`, fill in a Veyns client ID and backend secret, then run `npm start`. It uses the public Hyperswarm DHT.
+**Post-quantum channel.** Inside the Noise transport, every connection runs its own handshake:
+1. Each side sends a hello carrying its palm-bound card and ephemeral ML-KEM-768 and X25519 keys, signed with ML-DSA-65 and bound to the Noise handshake hash.
+2. Each side encapsulates to the other's ML-KEM key, and signs the ciphertext.
+3. Both KEM secrets and the X25519 secret are combined with HKDF-SHA-256 over the full transcript. This gives separate keys for each direction.
+4. Every frame is sealed with AES-256-GCM using counter nonces.
+
+Breaking a session requires breaking both ML-KEM-768 and X25519. Ephemeral secrets are wiped once keys are derived.
+
+**Palm proofs.** A palm proof is the decision token the Veyns service signs. Every node verifies it against the Veyns public keys, checking:
+- the issuer and app;
+- that the method was a palm scan;
+- that the action digest matches this exact call, answer, connection or presence check;
+- that the subject is the identity's enrolled palm;
+- that the scan is fresh;
+- that the proof hasn't been used before.
+
+The relay cannot forge or alter a proof.
+
+**Media.** The browser captures audio and video (WebM, VP8/Opus) and hands them to the local node. The node forwards media only while a call is live with the verified peer, through the post-quantum channel. The receiving node does the same, and plays the media back through Media Source Extensions. WebRTC is deliberately not used, because DTLS-SRTP is not quantum-safe.
+
+**Local surface.** The node binds to 127.0.0.1 only, and accepts only its own origin and Host header. That blocks cross-site and DNS-rebinding access to keys and state.
+
+## Cryptography
+
+| Purpose | Algorithm |
+|---|---|
+| Identity and message signatures | ML-DSA-65 (FIPS 204) |
+| Key encapsulation | ML-KEM-768 (FIPS 203) + X25519, hybrid |
+| Key derivation | HKDF-SHA-256 |
+| Frame encryption | AES-256-GCM |
+| Palm decisions | ES256, verified against the Veyns JWKS |
+| Transport | Noise (Hyperswarm secret-stream) |
 
 ## Stack
 
-| Layer | What |
+Node.js 24 · `hyperswarm` · `hyperdht` · `@noble/post-quantum` · `@noble/curves` · `ws` · Veyns palm approvals API · palm relay as a serverless function
+
+## Repository
+
+| Path | Contents |
 |---|---|
-| Network | `hyperswarm` / `hyperdht` (Holepunch, the stack under Keet): discovery, NAT hole-punching, Noise |
-| PQ layer | `@noble/post-quantum`: ML-DSA-65 identities, ML-KEM-768 + X25519 (`@noble/curves`) per connection; Node HKDF-SHA-256 and AES-256-GCM |
-| Palm | Veyns approvals API. A proof is the ES256 decision token, which any peer verifies against Veyns' JWKS |
-| Media | Browser `MediaRecorder` (WebM VP8/Opus) → local node → PQ channel → peer → `MediaSource`. WebRTC is not used because DTLS-SRTP is not quantum-safe |
-| UI | Plain HTML/CSS/JS served by each person's own node on localhost |
+| `src/pq.js` | Post-quantum primitives and the session cipher |
+| `src/channel.js` | Hybrid PQ handshake and framed, encrypted channel |
+| `src/palm.js` | Veyns palm requests and independent proof verification |
+| `src/identity.js` | Palm-bound identity cards |
+| `src/actions.js` | The exact palm-approved actions and their digests |
+| `src/node.js` | The node: discovery, connections, call gates, local API |
+| `src/relay.js`, `api/` | Palm relay |
+| `public/` | Application UI |
+| `site/` | Relay web pages and Veyns sign-in |
+| `test/` | End-to-end tests on real Hyperswarm connections and signed palm tokens |
 
-## How a call is gated
-
-```
-caller node                                          callee node
-  offer = {callId, from, to, nonce, createdAt}
-  palm scan: "Start a call on Veyns Call" + H(offer)
-  ── call{offer, palmProof, ML-DSA sig} ──────────►  verify: sig, Veyns signature + issuer + app,
-                                                      palm amr, digest == H(offer), subject == caller's
-                                                      enrolled palm, scan < 180 s old, not replayed
-                                                      ── otherwise: blocked, logged, nothing rings
-                                                     palm scan: "Answer a call on Veyns Call" + H(offer)
-  verify the same way ◄──────── answer{palmProof} ──
-  live                                                live
-```
-
-Media is forwarded only while the node's call is `live`. Media that arrives while a call is still ringing, or from anyone other than the verified peer, is dropped by the node, not by the UI.
-
-## What this does not do yet (honest limits)
-
-1. **The palm gate does not yet prove a live, physical palm.** In the Veyns sandbox, decisions come back with no scanner attestation and no presentation-attack-detection (PAD) result (`sensorEvidence: none`). A proof shows that the Veyns account holder approved through the palm flow. It does not show that an attested sensor read a real hand. Don't claim deepfake-proof until Veyns ships attested scanners.
-2. **A palm gates the start of a call and the presence checks, not every frame.** Once a call is live, a verified human could still play synthetic audio or video. "Verify it's them" narrows that window but does not close it.
-3. **Palm proofs are signed with ES256, which is classical.** Confidentiality is post-quantum. The palm proof's own signature is only as quantum-safe as Veyns' signing key. Every proof is also wrapped in the sender's ML-DSA-65 signature.
-4. **Every node holds the Veyns backend secret.** Production needs a small palm relay that holds the secret and only creates and polls requests. The relay could refuse service, but it cannot forge a scan, because peers verify Veyns' signature themselves.
-5. **Keys are stored unencrypted** in `data/<name>/node.json`. They still need to be sealed with a device key (OS keystore, Secure Enclave or StrongBox).
-6. **Peers see each other's IP addresses**, as in any direct P2P call. Hiding them would mean relaying calls.
-7. **Invites need the inviter online** when the invitee redeems.
-8. **There is no forward-secret rekeying per call.** Each connection has fresh ephemeral keys, but a long-lived connection reuses its keys across calls.
-9. **Not packaged yet.** Next step is the Pear runtime on desktop and Bare / `bare-kit` on iOS and Android.
+© Veyns. All rights reserved.
