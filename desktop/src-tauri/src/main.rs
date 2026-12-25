@@ -8,6 +8,7 @@ use std::fs;
 use std::net::TcpStream;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Mutex;
 use std::thread;
 use std::time::{Duration, SystemTime};
@@ -22,15 +23,50 @@ fn port() -> u16 {
     std::env::var("PALMWIRE_PORT").ok().and_then(|p| p.parse().ok()).unwrap_or(7100)
 }
 
+static MESSAGE: AtomicUsize = AtomicUsize::new(0);
+
 struct Engine(Mutex<Option<Child>>);
 
 fn engine_up() -> bool {
     TcpStream::connect_timeout(&([127, 0, 0, 1], port()).into(), Duration::from_millis(300)).is_ok()
 }
 
+/// Shows text on the loading page. The page may not have loaded yet when this runs (a message
+/// sent before it exists is lost and the spinner turns forever), so keep sending it for a while.
 fn problem(win: &WebviewWindow, text: &str) {
-    let quoted = format!("{:?}", text);
-    let _ = win.eval(&format!("window.palmwireProblem && window.palmwireProblem({quoted})"));
+    say(win, text, false);
+}
+
+fn say(win: &WebviewWindow, text: &str, busy: bool) {
+    // Only the newest message keeps being sent.
+    let mine = MESSAGE.fetch_add(1, Ordering::SeqCst) + 1;
+    let script = format!("window.palmwireProblem && window.palmwireProblem({:?}, {busy})", text);
+    let win = win.clone();
+    thread::spawn(move || {
+        for _ in 0..60 {
+            if MESSAGE.load(Ordering::SeqCst) != mine {
+                return;
+            }
+            let _ = win.eval(&script);
+            thread::sleep(Duration::from_millis(500));
+        }
+    });
+}
+
+/// The last few lines the engine printed, to show when it stops.
+fn engine_log_tail(app: &tauri::AppHandle) -> String {
+    let data = match std::env::var_os("PALMWIRE_HOME") {
+        Some(home) => PathBuf::from(home),
+        None => match app.path().app_data_dir() {
+            Ok(d) => d,
+            Err(_) => return String::new(),
+        },
+    }
+    .join("data")
+    .join("engine-output.log");
+    let text = fs::read_to_string(data).unwrap_or_default();
+    let lines: Vec<&str> = text.lines().filter(|l| !l.trim().is_empty()).collect();
+    lines[lines.len().saturating_sub(4)..].join("\n")
 }
 
 /// Finds the newest identity left by an unzipped download (a folder holding server.js and
@@ -146,16 +182,16 @@ fn main() {
                 );
                 return Ok(());
             }
-            match start_engine(app.handle()) {
-                Ok(child) => *app.state::<Engine>().0.lock().unwrap() = Some(child),
-                Err(e) => {
-                    problem(&win, &e);
-                    return Ok(());
-                }
-            }
+            // Everything slow (looking for an old copy, starting Node) happens off the main
+            // thread, so the window paints at once.
             let handle = app.handle().clone();
             thread::spawn(move || {
-                for _ in 0..200 {
+                match start_engine(&handle) {
+                    Ok(child) => *handle.state::<Engine>().0.lock().unwrap() = Some(child),
+                    Err(e) => return problem(&win, &e),
+                }
+                // A first start on a new computer can be slow while antivirus checks the engine.
+                for tick in 0..800 {
                     if engine_up() {
                         let _ = win.navigate(Url::parse(&format!("http://localhost:{}/", port())).unwrap());
                         return;
@@ -168,7 +204,15 @@ fn main() {
                         .as_mut()
                         .map_or(true, |c| matches!(c.try_wait(), Ok(Some(_))));
                     if exited {
-                        break;
+                        thread::sleep(Duration::from_millis(300));
+                        let tail = engine_log_tail(&handle);
+                        return problem(
+                            &win,
+                            &format!("The call engine stopped. Close Palmwire and open it again.\n\n{tail}"),
+                        );
+                    }
+                    if tick == 200 {
+                        say(&win, "Still starting. The first start on a new computer can take a minute.", true);
                     }
                     thread::sleep(Duration::from_millis(150));
                 }

@@ -11,7 +11,7 @@
   .dot { width: 22px; height: 22px; border-radius: 50%; border: 2px solid #ffffff33; border-top-color: #fff; animation: spin 0.9s linear infinite; }
   @keyframes spin { to { transform: rotate(360deg); } }
   p { margin: 0; color: #ffffffb3; max-width: 440px; }
-  p.err { color: #fff; }
+  p.err { color: #fff; white-space: pre-line; }
   .hide { display: none; }
 </style>
 </head>
@@ -22,12 +22,12 @@
   <p id="msg">Starting Palmwire…</p>
 </main>
 <script>
-  // The app shell calls this when the engine cannot start.
-  window.palmwireProblem = text => {
-    document.getElementById('dot').classList.add('hide');
+  // The app shell calls this when the engine cannot start (busy: still trying, keep the spinner).
+  window.palmwireProblem = (text, busy) => {
+    document.getElementById('dot').classList.toggle('hide', !busy);
     const m = document.getElementById('msg');
     m.textContent = text;
-    m.className = 'err';
+    m.className = busy ? '' : 'err';
   };
 </script>
 </body>
