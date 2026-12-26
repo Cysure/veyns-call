@@ -4,7 +4,9 @@
 //
 // Both carry the transcription model in whisper/ (vendor/whisper, fetched by scripts/get-whisper.js).
 // Windows also carries whisper-cli.exe; on a Mac, Homebrew's whisper-cpp provides it.
-//   build/desktop/VeynsCall              the engine the Windows installer (desktop/) carries
+//   build/desktop/VeynsCall              what the Windows installer (desktop/) carries next to its
+//                                        built-in Rust engine: the page, the speech models, the pinned
+//                                        settings and bootstrap.txt (the meeting point addresses)
 // Usage: node scripts/pack.js [windows|mac|desktop]   (no argument builds the two zips)
 //
 // The Veyns client ID, issuer and token algorithm are copied from this repo's .env and pinned
@@ -124,13 +126,18 @@ function packWindows() {
   report(out);
 }
 
-/** Stages the engine for the installed Windows app; desktop/ bundles it with Tauri. */
+/** Stages what the installed Windows app needs beside its Rust engine; desktop/ bundles it with Tauri. */
 function packDesktop() {
-  const { dir } = stage('desktop', p => p === 'win32-x64');
-  fs.mkdirSync(path.join(dir, 'node'));
-  fs.copyFileSync(process.execPath, path.join(dir, 'node', 'node.exe'));
+  const base = path.join(root, 'build', 'desktop');
+  const dir = path.join(base, 'VeynsCall');
+  fs.rmSync(base, { recursive: true, force: true });
+  fs.mkdirSync(dir, { recursive: true });
+  fs.cpSync(path.join(root, 'public'), path.join(dir, 'public'), { recursive: true });
   fs.writeFileSync(path.join(dir, '.env'), nodeEnv('\r\n'));
-  addWhisper(dir, true);
+  const boot = path.join(root, 'bootstrap.txt');
+  if (!fs.existsSync(boot)) throw new Error('Put the meeting point address in bootstrap.txt before packing (see README).');
+  fs.copyFileSync(boot, path.join(dir, 'bootstrap.txt'));
+  addWhisper(dir, false);
   console.log(`${dir} staged for the installer`);
 }
 

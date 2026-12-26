@@ -1,6 +1,6 @@
 [package]
 name = "palmwire"
-version = "0.2.1"
+version = "0.3.0"
 edition = "2021"
 description = "Palmwire"
 
@@ -9,8 +9,14 @@ tauri-build = { version = "2", features = [] }
 
 [dependencies]
 tauri = { version = "2", features = ["devtools"] }
+palmwire-engine = { path = "../../engine" }
+tokio = { version = "1", features = ["rt-multi-thread", "sync"] }
 
 [profile.release]
 strip = true
 lto = true
 opt-level = "s"
+
+# whisper.cpp runs much faster built for speed than for size.
+[profile.release.package.whisper-rs-sys]
+opt-level = 3

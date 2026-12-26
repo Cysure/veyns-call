@@ -1,22 +1,18 @@
-// Palmwire desktop app. It runs the call engine (Node, bundled) in the background and shows
-// its screens in a native window. The engine and the page are the same ones the zip download
-// uses; this shell adds an installer, a window of its own, and a per-user data folder that
-// survives updates.
+// Palmwire desktop app. It runs the call engine (Rust, inside this process) and shows its
+// screens in a native window. This shell adds an installer, a window of its own, and a
+// per-user data folder that survives updates. The engine stops when the app does.
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 use std::fs;
 use std::net::TcpStream;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::io::Write;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::Mutex;
+use std::sync::{mpsc, Arc, Mutex};
 use std::thread;
 use std::time::{Duration, SystemTime};
 
 use tauri::{Manager, RunEvent, Url, WebviewWindow};
-
-#[cfg(windows)]
-use std::os::windows::process::CommandExt;
 
 /// 7100 unless PALMWIRE_PORT says otherwise (used to test beside a running copy).
 fn port() -> u16 {
@@ -25,7 +21,8 @@ fn port() -> u16 {
 
 static MESSAGE: AtomicUsize = AtomicUsize::new(0);
 
-struct Engine(Mutex<Option<Child>>);
+/// Stops the engine when the app exits.
+struct Engine(Mutex<Option<tokio::sync::oneshot::Sender<()>>>);
 
 fn engine_up() -> bool {
     TcpStream::connect_timeout(&([127, 0, 0, 1], port()).into(), Duration::from_millis(300)).is_ok()
@@ -132,12 +129,7 @@ fn import_old_identity(data: &Path) {
     }
 }
 
-fn start_engine(app: &tauri::AppHandle) -> Result<Child, String> {
-    let engine = app
-        .path()
-        .resource_dir()
-        .map_err(|e| e.to_string())?
-        .join("engine");
+fn data_dir(app: &tauri::AppHandle) -> Result<PathBuf, String> {
     // PALMWIRE_HOME moves the data folder elsewhere, for testing beside a real install.
     let data = match std::env::var_os("PALMWIRE_HOME") {
         Some(home) => PathBuf::from(home),
@@ -145,26 +137,51 @@ fn start_engine(app: &tauri::AppHandle) -> Result<Child, String> {
     }
     .join("data");
     fs::create_dir_all(&data).map_err(|e| e.to_string())?;
-    import_old_identity(&data);
+    Ok(data)
+}
 
-    let log = fs::File::create(data.join("engine-output.log")).map_err(|e| e.to_string())?;
-    let node = if cfg!(windows) {
-        engine.join("node").join("node.exe")
-    } else {
-        engine.join("node").join("node")
+/// Starts the engine on its own thread and async runtime. Returns once it serves its page.
+fn start_engine(app: &tauri::AppHandle) -> Result<tokio::sync::oneshot::Sender<()>, String> {
+    // PALMWIRE_ENGINE points at another settings folder (.env, bootstrap.txt), for testing.
+    let engine = match std::env::var_os("PALMWIRE_ENGINE") {
+        Some(dir) => PathBuf::from(dir),
+        None => app.path().resource_dir().map_err(|e| e.to_string())?.join("engine"),
     };
-    let mut cmd = Command::new(node);
-    cmd.arg("server.js")
-        .current_dir(&engine)
-        .env("PALMWIRE_DATA", &data)
-        .env("PALMWIRE_PARENT", std::process::id().to_string())
-        .env("PALMWIRE_PORT", port().to_string())
-        .stdin(Stdio::null())
-        .stdout(log.try_clone().map_err(|e| e.to_string())?)
-        .stderr(log);
-    #[cfg(windows)]
-    cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW: no console behind the app
-    cmd.spawn().map_err(|e| format!("Could not start the call engine: {e}"))
+    let data = data_dir(app)?;
+    import_old_identity(&data);
+    let log = Arc::new(Mutex::new(fs::File::create(data.join("engine-output.log")).map_err(|e| e.to_string())?));
+    let (ready_tx, ready_rx) = mpsc::channel::<Result<(), String>>();
+    let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
+    thread::spawn(move || {
+        let runtime = match tokio::runtime::Builder::new_multi_thread().enable_all().build() {
+            Ok(r) => r,
+            Err(e) => return ready_tx.send(Err(e.to_string())).unwrap_or(()),
+        };
+        runtime.block_on(async move {
+            let write = log.clone();
+            let paths = palmwire_engine::app::AppPaths { app_dir: engine, data_dir: data, port: port() };
+            let started = palmwire_engine::app::start_app(paths, Arc::new(move |line| {
+                let _ = writeln!(write.lock().unwrap(), "{line}");
+            }))
+            .await;
+            match started {
+                Ok(node) => {
+                    let _ = ready_tx.send(Ok(()));
+                    let _ = stop_rx.await;
+                    node.close().await;
+                }
+                Err(e) => {
+                    let _ = writeln!(log.lock().unwrap(), "{e:#}");
+                    let _ = ready_tx.send(Err(format!("{e:#}")));
+                }
+            }
+        });
+    });
+    match ready_rx.recv_timeout(Duration::from_secs(120)) {
+        Ok(Ok(())) => Ok(stop_tx),
+        Ok(Err(e)) => Err(format!("The call engine stopped. Close Palmwire and open it again.\n\n{e}")),
+        Err(_) => Err("The call engine did not start. Close Palmwire and open it again.".into()),
+    }
 }
 
 fn main() {
@@ -182,41 +199,25 @@ fn main() {
                 );
                 return Ok(());
             }
-            // Everything slow (looking for an old copy, starting Node) happens off the main
+            // Everything slow (looking for an old copy, starting the engine) happens off the main
             // thread, so the window paints at once.
             let handle = app.handle().clone();
             thread::spawn(move || {
+                let slow = win.clone();
+                thread::spawn(move || {
+                    thread::sleep(Duration::from_secs(30));
+                    if !engine_up() {
+                        say(&slow, "Still starting. The first start on a new computer can take a minute.", true);
+                    }
+                });
                 match start_engine(&handle) {
-                    Ok(child) => *handle.state::<Engine>().0.lock().unwrap() = Some(child),
-                    Err(e) => return problem(&win, &e),
-                }
-                // A first start on a new computer can be slow while antivirus checks the engine.
-                for tick in 0..800 {
-                    if engine_up() {
-                        let _ = win.navigate(Url::parse(&format!("http://localhost:{}/", port())).unwrap());
-                        return;
-                    }
-                    let exited = handle
-                        .state::<Engine>()
-                        .0
-                        .lock()
-                        .unwrap()
-                        .as_mut()
-                        .map_or(true, |c| matches!(c.try_wait(), Ok(Some(_))));
-                    if exited {
-                        thread::sleep(Duration::from_millis(300));
+                    Ok(stop) => *handle.state::<Engine>().0.lock().unwrap() = Some(stop),
+                    Err(e) => {
                         let tail = engine_log_tail(&handle);
-                        return problem(
-                            &win,
-                            &format!("The call engine stopped. Close Palmwire and open it again.\n\n{tail}"),
-                        );
+                        return problem(&win, if tail.is_empty() { e } else { format!("{e}\n\n{tail}") }.as_str());
                     }
-                    if tick == 200 {
-                        say(&win, "Still starting. The first start on a new computer can take a minute.", true);
-                    }
-                    thread::sleep(Duration::from_millis(150));
                 }
-                problem(&win, "The call engine did not start. Close Palmwire and open it again.");
+                let _ = win.navigate(Url::parse(&format!("http://localhost:{}/", port())).unwrap());
             });
             Ok(())
         })
@@ -224,8 +225,10 @@ fn main() {
         .expect("Palmwire could not start")
         .run(|app, event| {
             if let RunEvent::Exit = event {
-                if let Some(mut child) = app.state::<Engine>().0.lock().unwrap().take() {
-                    let _ = child.kill();
+                if let Some(stop) = app.state::<Engine>().0.lock().unwrap().take() {
+                    let _ = stop.send(());
+                    // A moment for the engine to say goodbye to peers.
+                    thread::sleep(Duration::from_millis(300));
                 }
             }
         });

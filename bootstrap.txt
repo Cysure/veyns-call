@@ -1,0 +1,3 @@
+# Meeting points for finding peers (one multiaddr per line). Local test address for now;
+# the small server replaces it before testing between two computers.
+/ip4/127.0.0.1/udp/7199/quic-v1/p2p/12D3KooWDgK5J3s6UznxgofxbiSLBcYuGXYXWShjdMeMMWzhJrid

@@ -74,6 +74,26 @@ The relay cannot forge or alter a proof.
 
 Node.js 24 · `hyperswarm` · `hyperdht` · `@noble/post-quantum` · `@noble/curves` · `ws` · Veyns palm approvals API · palm relay as a serverless function
 
+## Rust engine (Windows desktop)
+
+The Windows app runs a Rust engine inside the app itself, with no Node.js. It lives in `engine/`, speaks the same local API and WebSocket as the Node engine, so `public/` is shared, and reads the same `node.json`, so an existing identity, card and contacts carry over. Android, Mac and the zip downloads still use the Node engine until they move too. The two networks are separate: a Rust app and a Node app cannot call each other.
+
+**Network.** rust-libp2p over QUIC. Discovery is a private Kademlia DHT (`/palmwire/kad/1.0.0`, not the public IPFS DHT). Nodes announce themselves as providers of the same topics as before: their inbox, their username and their open invites. Peers behind NAT reach each other through hole punching (DCUtR).
+
+**No relay for calls.** A circuit relay on the meeting point is used for one thing only: carrying the few small messages that coordinate a hole punch. The engine never opens or accepts the call protocol while a peer has any relayed connection, and it closes a relayed connection as soon as a direct one exists. So calls, signalling and media always go directly between the two devices. The meeting point also caps every relayed circuit at 64 KB and 60 seconds. If hole punching fails (for example both people behind strict carrier NAT), the two people cannot call: there is no media relay to fall back to, by design.
+
+**Channel binding.** libp2p's TLS cannot export a handshake hash, so the post-quantum handshake is bound to the two libp2p peer IDs of the connection instead of the Noise hash.
+
+**Meeting point.** `palmwire-boot` is a Kademlia server plus that hole-punch relay. Its address goes in `bootstrap.txt` (one multiaddr per line), which `node scripts/pack.js desktop` copies into the installer.
+
+| Command | Does |
+|---|---|
+| `cargo test` (in `engine/`) | Rust ports of the Node tests: real QUIC connections, palm proofs, recording, transcription |
+| `cargo run --bin palmwire-boot -- --key data/boot/boot-key` | Runs a meeting point on 127.0.0.1:7199 and prints its address |
+| `node scripts/pack.js desktop`, then `npx tauri build` in `desktop/` | Builds the Windows installer |
+
+Building needs LLVM (for whisper.cpp's bindings) and Visual Studio 2022 C++ tools. Point the build at both in a local `.cargo/config.toml` (not committed, the paths differ per machine): under `[env]`, set `LIBCLANG_PATH` to the LLVM `bin` folder and `CMAKE_GENERATOR = "Visual Studio 17 2022"`.
+
 ## Repository
 
 | Path | Contents |
@@ -88,5 +108,7 @@ Node.js 24 · `hyperswarm` · `hyperdht` · `@noble/post-quantum` · `@noble/cur
 | `public/` | Application UI |
 | `site/` | Relay web pages and Veyns sign-in |
 | `test/` | End-to-end tests on real Hyperswarm connections and signed palm tokens |
+| `engine/` | The Rust engine for the Windows app, its meeting point (`palmwire-boot`) and its tests |
+| `desktop/` | The Windows app (Tauri 2), running the Rust engine in-process |
 
 © Veyns. All rights reserved.
