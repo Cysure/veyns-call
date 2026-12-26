@@ -6,7 +6,8 @@
 // Windows also carries whisper-cli.exe; on a Mac, Homebrew's whisper-cpp provides it.
 //   build/desktop/VeynsCall              what the Windows installer (desktop/) carries next to its
 //                                        built-in Rust engine: the page, the speech models, the pinned
-//                                        settings and bootstrap.txt (the meeting point addresses)
+//                                        settings. No bootstrap.txt: the app finds people on the
+//                                        public libp2p network.
 // Usage: node scripts/pack.js [windows|mac|desktop]   (no argument builds the two zips)
 //
 // The Veyns client ID, issuer and token algorithm are copied from this repo's .env and pinned
@@ -134,9 +135,6 @@ function packDesktop() {
   fs.mkdirSync(dir, { recursive: true });
   fs.cpSync(path.join(root, 'public'), path.join(dir, 'public'), { recursive: true });
   fs.writeFileSync(path.join(dir, '.env'), nodeEnv('\r\n'));
-  const boot = path.join(root, 'bootstrap.txt');
-  if (!fs.existsSync(boot)) throw new Error('Put the meeting point address in bootstrap.txt before packing (see README).');
-  fs.copyFileSync(boot, path.join(dir, 'bootstrap.txt'));
   addWhisper(dir, false);
   console.log(`${dir} staged for the installer`);
 }

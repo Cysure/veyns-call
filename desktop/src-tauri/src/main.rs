@@ -142,7 +142,7 @@ fn data_dir(app: &tauri::AppHandle) -> Result<PathBuf, String> {
 
 /// Starts the engine on its own thread and async runtime. Returns once it serves its page.
 fn start_engine(app: &tauri::AppHandle) -> Result<tokio::sync::oneshot::Sender<()>, String> {
-    // PALMWIRE_ENGINE points at another settings folder (.env, bootstrap.txt), for testing.
+    // PALMWIRE_ENGINE points at another settings folder (.env, and a bootstrap.txt for a local meeting point), for testing.
     let engine = match std::env::var_os("PALMWIRE_ENGINE") {
         Some(dir) => PathBuf::from(dir),
         None => app.path().resource_dir().map_err(|e| e.to_string())?.join("engine"),

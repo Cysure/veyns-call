@@ -1,7 +1,7 @@
 //! The Palmwire meeting point: a Kademlia node that stores who serves which topic, and a
 //! relay used only to coordinate hole punching. Calls never pass through it.
 //!   palmwire-boot [--ip 0.0.0.0] [--port 7199] [--key boot-key]
-//! Prints the address to put in bootstrap.txt.
+//! A local meeting point for tests. Prints the address to put in PALMWIRE_BOOTSTRAP or bootstrap.txt.
 
 use palmwire_engine::net::start_boot;
 use std::path::PathBuf;

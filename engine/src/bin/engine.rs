@@ -1,6 +1,7 @@
 //! Runs one Palmwire node without the desktop window, for development:
 //!   palmwire-engine [app folder]
-//! The app folder holds .env, bootstrap.txt, public/ and whisper/ (default: the repo root).
+//! The app folder holds .env, public/ and whisper/ (default: the repo root), and a bootstrap.txt
+//! only to use a local meeting point instead of the public network.
 //! PALMWIRE_PORT, PALMWIRE_DATA and PALMWIRE_BOOTSTRAP override the defaults.
 
 use palmwire_engine::app::{start_app, AppPaths};

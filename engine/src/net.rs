@@ -1,30 +1,52 @@
 //! The network: rust-libp2p over QUIC.
 //!
-//! Discovery is a private Kademlia DHT (its own protocol name, not the public IPFS one).
-//! A "topic" is a 32-byte key; a node that serves a topic announces itself as a provider
-//! of that key, and a node that looks for a topic asks the DHT for its providers and
-//! connects to them. Topics are the same as before: a person's inbox, a username, an invite.
+//! Discovery runs on a Kademlia DHT. A "topic" is a 32-byte key; a node that serves a topic
+//! announces itself as a provider of that key, and a node that looks for a topic asks the DHT
+//! for its providers and connects to them. Topics are the same as before: a person's inbox, a
+//! username, an invite.
 //!
-//! Direct connections only. Peers behind NAT reach each other through hole punching
-//! (DCUtR). A relay (circuit relay v2 on the boot node) is used for exactly one thing: to
-//! carry the few small messages that coordinate the hole punch. The call protocol is never
-//! opened or accepted while a peer has any relayed connection, and a relayed connection is
-//! closed as soon as a direct one exists. So no call data, signalling or media, ever
-//! crosses a relay. If hole punching fails, the two people cannot call; there is no
-//! media relay to fall back to, by design. The boot node also caps every circuit at a few
-//! kilobytes and one minute (see `boot_relay_config`).
+//! Two ways to run it:
+//!
+//! * Public (the default, used by the app). The public IPFS/libp2p DHT ("Amino",
+//!   `/ipfs/kad/1.0.0`) and its public bootstrap peers. We run nothing of our own. The node is
+//!   a DHT client only: it asks and announces, it never stores other people's records. Keys
+//!   put on the public DHT are hashed once more under a Palmwire label and look like any other
+//!   content hash there. A provider record holds only a libp2p peer ID (a random key made on
+//!   this device, not the person's identity) and the address of a public relay reservation.
+//!   No name, handle, card or palm data ever goes into the DHT: who someone is gets proved
+//!   inside the post-quantum channel, signed with ML-DSA, after a direct connection exists.
+//!   What the DHT and the relays can see: our IP address and port, our libp2p peer ID, the
+//!   hashed keys we announce and look up, and that we speak the Palmwire call protocol. Anyone
+//!   who already knows a username or an inbox ID can compute its key and find the IP address
+//!   of the device that serves it, exactly as with Hyperswarm in the Node app.
+//!
+//! * Local meeting point (tests and the lab). A private DHT under its own protocol name, with
+//!   `palmwire-boot` as the only server and relay. Chosen by giving bootstrap addresses
+//!   (PALMWIRE_BOOTSTRAP or a bootstrap.txt next to the app).
+//!
+//! Direct connections only. Peers behind NAT reach each other through hole punching (DCUtR).
+//! A relay (circuit relay v2: public relays, or the boot node) is used for exactly one thing:
+//! to carry the few small messages that coordinate the hole punch, plus a short list of the
+//! peer's LAN addresses so that two devices on one network can connect without a punch. The
+//! call protocol is never opened or accepted while a peer has any relayed connection, and a
+//! relayed connection is closed as soon as a direct one exists. So no call data, signalling
+//! or media, ever crosses a relay. If hole punching fails, the two people cannot call; there
+//! is no media relay to fall back to, by design. Public relays cap circuits at a few minutes
+//! and about 128 KiB anyway; the boot node caps them harder (see `boot_relay_config`).
 
 use crate::channel::{self, Channel, Incoming};
 use crate::pq::{sha256, Keys};
 use anyhow::{Context, Result};
-use futures::StreamExt;
+use futures::{AsyncReadExt, AsyncWriteExt, StreamExt};
+use libp2p::core::transport::ListenerId;
 use libp2p::core::ConnectedPoint;
 use libp2p::kad::{self, store::MemoryStore, GetProvidersOk, QueryResult, RecordKey};
 use libp2p::multiaddr::Protocol;
-use libp2p::swarm::{dial_opts::DialOpts, ConnectionId, NetworkBehaviour, SwarmEvent};
+use libp2p::swarm::{dial_opts::{DialOpts, PeerCondition}, ConnectionId, NetworkBehaviour, SwarmEvent};
 use libp2p::{dcutr, identify, identity, noise, ping, relay, yamux, Multiaddr, PeerId, StreamProtocol, Swarm, SwarmBuilder};
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
+use std::net::Ipv4Addr;
 use std::path::Path;
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
@@ -32,18 +54,54 @@ use tokio::sync::mpsc;
 use tokio_util::compat::FuturesAsyncReadCompatExt;
 
 pub const CALL_PROTOCOL: StreamProtocol = StreamProtocol::new("/palmwire/call/1");
+/// The private DHT of the local meeting point.
 pub const KAD_PROTOCOL: StreamProtocol = StreamProtocol::new("/palmwire/kad/1.0.0");
 const IDENTIFY_PROTOCOL: &str = "/palmwire/id/1";
-/// How often a node re-announces the topics it serves, and how long a stale record lives.
-const PROVIDE_EVERY: Duration = Duration::from_secs(30);
+/// The public IPFS/libp2p DHT and the identify protocol its peers speak.
+pub const PUBLIC_KAD_PROTOCOL: StreamProtocol = StreamProtocol::new("/ipfs/kad/1.0.0");
+const PUBLIC_IDENTIFY_PROTOCOL: &str = "/ipfs/id/1.0.0";
+/// Sent over a relayed connection only: our LAN addresses, so peers on one network skip the punch.
+const LAN_PROTOCOL: StreamProtocol = StreamProtocol::new("/palmwire/lan/1");
+const HOP_PROTOCOL: StreamProtocol = StreamProtocol::new("/libp2p/circuit/relay/0.2.0/hop");
+/// Public relay reservations to hold at once.
+const RELAYS_WANTED: usize = 2;
+
+/// The public bootstrap peers that IPFS and libp2p ship with.
+pub const PUBLIC_BOOTSTRAP: &[&str] = &[
+    "/dnsaddr/bootstrap.libp2p.io/p2p/QmNnooDu7bfjPFoTZYxMNLWUQJyrVwtbZg5gBMjTezGAJN",
+    "/dnsaddr/bootstrap.libp2p.io/p2p/QmQCU2EcMqAqQPR2i9bChDtGNJchTbq5TbXJJ16u19uLTa",
+    "/dnsaddr/bootstrap.libp2p.io/p2p/QmbLHAnMoJPWSCR5Zhtx6BHJX9KiKNN6tpvbUcqanj75Nb",
+    "/dnsaddr/bootstrap.libp2p.io/p2p/QmcZf59bWwK5XFi76CZX8cbJ4BhTzzA3gU1ZjYZcYW3dwt",
+    "/dnsaddr/va1.bootstrap.libp2p.io/p2p/12D3KooWKnDdG3iXw9eTFijk3EWSunZcFi54Zka4wmtqtt6rPxc8",
+    "/ip4/104.131.131.82/udp/4001/quic-v1/p2p/QmaCpDMGvV2BGHeYERUEnRQAwe3N8SzbUtfsmvsqQLuvuJ",
+];
+
 const PROVIDER_TTL: Duration = Duration::from_secs(300);
-/// How often a node looks again for the topics it is searching.
-const LOOK_EVERY: Duration = Duration::from_secs(5);
+
+/// How often a node re-announces the topics it serves and looks again for the ones it searches.
+/// The public DHT is shared with everyone, so it is asked far less often than our own one.
+struct Pace {
+    provide: Duration,
+    look: Duration,
+}
+const LOCAL_PACE: Pace = Pace { provide: Duration::from_secs(30), look: Duration::from_secs(5) };
+const PUBLIC_PACE: Pace = Pace { provide: Duration::from_secs(600), look: Duration::from_secs(20) };
 
 pub type Topic = [u8; 32];
 
 pub fn topic(kind: &str, value: &str) -> Topic {
     sha256(format!("veyns-call/v1/{kind}/{value}"))
+}
+
+/// The DHT key for a topic. On the public DHT it is hashed again under our own label and
+/// wrapped as a sha2-256 multihash, so it looks like any content key there and cannot be
+/// matched against the Node app's Hyperswarm topics.
+fn dht_key(t: &Topic, public: bool) -> RecordKey {
+    if !public {
+        return RecordKey::new(t);
+    }
+    let h = sha256([b"palmwire/amino/v1\n".as_slice(), t].concat());
+    RecordKey::new(&[[0x12u8, 0x20].as_slice(), &h].concat())
 }
 
 /// The key pair and card used for new channels. None until the person has an identity.
@@ -65,6 +123,7 @@ pub struct NewChannel {
 
 pub struct NetConfig {
     pub port: u16,
+    /// Local meeting point addresses. Empty means the public network.
     pub bootstrap: Vec<Multiaddr>,
     pub key_file: std::path::PathBuf,
     pub log: Arc<dyn Fn(String) + Send + Sync>,
@@ -95,10 +154,14 @@ pub fn load_or_create_key(path: &Path) -> Result<identity::Keypair> {
 }
 
 pub fn kad_config() -> kad::Config {
-    let mut c = kad::Config::new(KAD_PROTOCOL);
+    kad_config_for(KAD_PROTOCOL)
+}
+
+fn kad_config_for(protocol: StreamProtocol) -> kad::Config {
+    let mut c = kad::Config::new(protocol);
     c.set_provider_record_ttl(Some(PROVIDER_TTL));
     c.set_provider_publication_interval(None);
-    c.set_query_timeout(Duration::from_secs(20));
+    c.set_query_timeout(Duration::from_secs(30));
     c
 }
 
@@ -110,6 +173,21 @@ fn peer_of(addr: &Multiaddr) -> Option<PeerId> {
     addr.iter().find_map(|p| if let Protocol::P2p(id) = p { Some(id) } else { None })
 }
 
+fn ip4_of(addr: &Multiaddr) -> Option<Ipv4Addr> {
+    addr.iter().find_map(|p| if let Protocol::Ip4(ip) = p { Some(ip) } else { None })
+}
+
+/// A LAN or loopback QUIC address: the only kind we hand to peers over a relay, or dial from one.
+fn is_lan(addr: &Multiaddr) -> bool {
+    let quic = addr.iter().any(|p| matches!(p, Protocol::QuicV1));
+    let lan = ip4_of(addr).is_some_and(|ip| ip.is_private() || ip.is_loopback() || ip.is_link_local());
+    quic && lan && !is_relayed(addr)
+}
+
+fn is_public_ip(addr: &Multiaddr) -> bool {
+    ip4_of(addr).is_some_and(|ip| !(ip.is_private() || ip.is_loopback() || ip.is_link_local() || ip.is_unspecified()))
+}
+
 /// Ties the post-quantum handshake to this libp2p connection: both peer IDs, in order.
 fn binding(a: &PeerId, b: &PeerId) -> [u8; 32] {
     let (lo, hi) = if a.to_bytes() < b.to_bytes() { (a, b) } else { (b, a) };
@@ -118,33 +196,49 @@ fn binding(a: &PeerId, b: &PeerId) -> [u8; 32] {
 
 #[derive(Default)]
 struct PeerState {
-    direct: HashSet<ConnectionId>,
+    direct: HashMap<ConnectionId, Multiaddr>,
     relayed: HashSet<ConnectionId>,
     /// A handshake is running (either direction).
     opening: bool,
     channel: Option<(Channel, bool)>, // (channel, opened by us)
+    /// Our LAN addresses went to this peer over the relay.
+    lan_sent: bool,
 }
 
 enum Internal {
     Inbound(PeerId, libp2p::Stream),
     Done { peer: PeerId, outbound: bool, result: Result<channel::Ready<tokio_util::compat::Compat<libp2p::Stream>>> },
+    Lan(PeerId, Vec<Multiaddr>),
 }
 
 /// Starts the network task. New PQ channels arrive on the returned receiver.
 pub async fn start(cfg: NetConfig, me: Me) -> Result<(mpsc::UnboundedSender<Command>, mpsc::UnboundedReceiver<NewChannel>, PeerId)> {
+    let public = cfg.bootstrap.is_empty();
+    let bootstrap: Vec<Multiaddr> = if public {
+        PUBLIC_BOOTSTRAP.iter().filter_map(|a| a.parse().ok()).collect()
+    } else {
+        cfg.bootstrap.clone()
+    };
     let key = load_or_create_key(&cfg.key_file)?;
     let local = key.public().to_peer_id();
     let mut swarm = SwarmBuilder::with_existing_identity(key)
         .with_tokio()
         .with_quic()
+        .with_dns()?
         .with_relay_client(noise::Config::new, yamux::Config::default)?
         .with_behaviour(|k, relay_client| Behaviour {
             kad: {
-                let mut kad = kad::Behaviour::with_config(k.public().to_peer_id(), MemoryStore::new(k.public().to_peer_id()), kad_config());
+                let id = k.public().to_peer_id();
+                let protocol = if public { PUBLIC_KAD_PROTOCOL } else { KAD_PROTOCOL };
+                let mut kad = kad::Behaviour::with_config(id, MemoryStore::new(id), kad_config_for(protocol));
                 kad.set_mode(Some(kad::Mode::Client));
                 kad
             },
-            identify: identify::Behaviour::new(identify::Config::new(IDENTIFY_PROTOCOL.into(), k.public())),
+            identify: identify::Behaviour::new(
+                // On the public network only external (relay) addresses go out, never the LAN ones.
+                identify::Config::new((if public { PUBLIC_IDENTIFY_PROTOCOL } else { IDENTIFY_PROTOCOL }).into(), k.public())
+                    .with_hide_listen_addrs(public),
+            ),
             ping: ping::Behaviour::new(ping::Config::new()),
             relay_client,
             dcutr: dcutr::Behaviour::new(k.public().to_peer_id()),
@@ -154,7 +248,9 @@ pub async fn start(cfg: NetConfig, me: Me) -> Result<(mpsc::UnboundedSender<Comm
         .build();
 
     swarm.listen_on(format!("/ip4/0.0.0.0/udp/{}/quic-v1", cfg.port).parse()?).context("listen")?;
-    let mut incoming = swarm.behaviour().stream.new_control().accept(CALL_PROTOCOL).expect("one listener");
+    let mut control = swarm.behaviour().stream.new_control();
+    let mut incoming = control.accept(CALL_PROTOCOL).expect("one listener");
+    let mut lan_in = control.accept(LAN_PROTOCOL).expect("one listener");
     let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
     let (new_tx, new_rx) = mpsc::unbounded_channel();
     let (int_tx, int_rx) = mpsc::unbounded_channel();
@@ -166,10 +262,31 @@ pub async fn start(cfg: NetConfig, me: Me) -> Result<(mpsc::UnboundedSender<Comm
             }
         }
     });
+    let it = int_tx.clone();
+    tokio::spawn(async move {
+        while let Some((peer, mut stream)) = lan_in.next().await {
+            let it = it.clone();
+            tokio::spawn(async move {
+                let mut buf = Vec::new();
+                let read = tokio::time::timeout(Duration::from_secs(10), (&mut stream).take(4096).read_to_end(&mut buf)).await;
+                if !matches!(read, Ok(Ok(_))) {
+                    return;
+                }
+                let list: Vec<String> = serde_json::from_slice(&buf).unwrap_or_default();
+                let addrs: Vec<Multiaddr> = list.iter().filter_map(|a| a.parse().ok()).filter(is_lan).take(8).collect();
+                let _ = it.send(Internal::Lan(peer, addrs));
+            });
+        }
+    });
+    let pace = if public { PUBLIC_PACE } else { LOCAL_PACE };
     let mut net = Net {
-        swarm, local, me, log: cfg.log, bootstrap: cfg.bootstrap, peers: HashMap::new(), serving: HashSet::new(),
-        looking: HashSet::new(), wanted: HashMap::new(), queries: HashMap::new(), int_tx, new_tx,
+        swarm, local, me, log: cfg.log, public, pace, bootstrap, peers: HashMap::new(), serving: HashSet::new(),
+        looking: HashSet::new(), wanted: HashMap::new(), queries: HashMap::new(), dialed: HashMap::new(),
+        relays: HashMap::new(), relays_tried: HashSet::new(), announce_soon: false, int_tx, new_tx,
     };
+    if public {
+        (net.log)("network: public libp2p DHT".into());
+    }
     net.connect_bootstrap();
     tokio::spawn(net.run(cmd_rx, int_rx));
     Ok((cmd_tx, new_rx, local))
@@ -180,6 +297,8 @@ struct Net {
     local: PeerId,
     me: Me,
     log: Arc<dyn Fn(String) + Send + Sync>,
+    public: bool,
+    pace: Pace,
     bootstrap: Vec<Multiaddr>,
     peers: HashMap<PeerId, PeerState>,
     serving: HashSet<Topic>,
@@ -187,6 +306,13 @@ struct Net {
     /// Peers found under a topic we look for, waiting for (or holding) a channel.
     wanted: HashMap<PeerId, HashSet<Topic>>,
     queries: HashMap<kad::QueryId, Topic>,
+    /// The address we reached each directly dialled peer at (public relays are picked from these).
+    dialed: HashMap<PeerId, Multiaddr>,
+    /// Public relay reservations we hold or are asking for.
+    relays: HashMap<PeerId, ListenerId>,
+    relays_tried: HashSet<PeerId>,
+    /// Re-announce every served topic at the next short tick (addresses changed).
+    announce_soon: bool,
     int_tx: mpsc::UnboundedSender<Internal>,
     new_tx: mpsc::UnboundedSender<NewChannel>,
 }
@@ -196,8 +322,10 @@ impl Net {
         for addr in self.bootstrap.clone() {
             if let Some(peer) = peer_of(&addr) {
                 self.swarm.behaviour_mut().kad.add_address(&peer, addr.clone());
-                // Reachable through the boot node's relay, for the hole punch only.
-                let _ = self.swarm.listen_on(addr.clone().with(Protocol::P2pCircuit));
+                if !self.public {
+                    // Reachable through the boot node's relay, for the hole punch only.
+                    let _ = self.swarm.listen_on(addr.clone().with(Protocol::P2pCircuit));
+                }
             }
             let _ = self.swarm.dial(addr);
         }
@@ -205,9 +333,10 @@ impl Net {
     }
 
     async fn run(mut self, mut cmds: mpsc::UnboundedReceiver<Command>, mut internal: mpsc::UnboundedReceiver<Internal>) {
-        let mut provide = tokio::time::interval(PROVIDE_EVERY);
-        let mut look = tokio::time::interval(LOOK_EVERY);
+        let mut provide = tokio::time::interval(self.pace.provide);
+        let mut look = tokio::time::interval(self.pace.look);
         let mut reboot = tokio::time::interval(Duration::from_secs(60));
+        let mut soon = tokio::time::interval(Duration::from_secs(5));
         reboot.tick().await;
         loop {
             tokio::select! {
@@ -219,13 +348,19 @@ impl Net {
                         if client && self.looking.insert(topic) { self.look(topic); }
                     }
                     Some(Command::Leave { topic }) => {
-                        if self.serving.remove(&topic) { self.swarm.behaviour_mut().kad.stop_providing(&RecordKey::new(&topic)); }
+                        if self.serving.remove(&topic) {
+                            let key = dht_key(&topic, self.public);
+                            self.swarm.behaviour_mut().kad.stop_providing(&key);
+                        }
                         self.looking.remove(&topic);
                         for set in self.wanted.values_mut() { set.remove(&topic); }
                     }
                 },
                 Some(msg) = internal.recv() => self.on_internal(msg),
                 _ = provide.tick() => { for t in self.serving.clone() { self.provide(t); } }
+                _ = soon.tick() => {
+                    if std::mem::take(&mut self.announce_soon) { for t in self.serving.clone() { self.provide(t); } }
+                }
                 _ = look.tick() => { for t in self.looking.clone() { self.look(t); } }
                 _ = reboot.tick() => {
                     if self.swarm.connected_peers().count() == 0 { self.connect_bootstrap(); }
@@ -237,27 +372,81 @@ impl Net {
         }
     }
 
+    /// On the public DHT a provider record is only useful with a relay address in it (servers
+    /// drop records that carry no address), so announcing waits for the first reservation.
     fn provide(&mut self, t: Topic) {
-        let _ = self.swarm.behaviour_mut().kad.start_providing(RecordKey::new(&t));
+        if self.public && !self.swarm.external_addresses().any(is_relayed) {
+            return;
+        }
+        let key = dht_key(&t, self.public);
+        let _ = self.swarm.behaviour_mut().kad.start_providing(key);
     }
 
     fn look(&mut self, t: Topic) {
         if self.queries.values().any(|q| *q == t) {
             return;
         }
-        let id = self.swarm.behaviour_mut().kad.get_providers(RecordKey::new(&t));
+        let key = dht_key(&t, self.public);
+        let id = self.swarm.behaviour_mut().kad.get_providers(key);
         self.queries.insert(id, t);
+    }
+
+    /// Asks a public DHT peer that offers relaying for a reservation, until we hold enough.
+    fn maybe_reserve(&mut self, peer: PeerId, protocols: &[StreamProtocol]) {
+        if !self.public || self.relays.len() >= RELAYS_WANTED || self.relays.contains_key(&peer) || self.relays_tried.contains(&peer) {
+            return;
+        }
+        if !protocols.contains(&HOP_PROTOCOL) {
+            return;
+        }
+        let Some(addr) = self.dialed.get(&peer).filter(|a| is_public_ip(a)).cloned() else { return };
+        let base: Multiaddr = addr.iter().filter(|p| !matches!(p, Protocol::P2p(_))).collect();
+        self.relays_tried.insert(peer);
+        if let Ok(id) = self.swarm.listen_on(base.with(Protocol::P2p(peer)).with(Protocol::P2pCircuit)) {
+            self.relays.insert(peer, id);
+        }
+    }
+
+    /// Over the first relayed connection to a peer, tell it our LAN addresses.
+    fn send_lan(&mut self, peer: PeerId) {
+        let state = self.peers.entry(peer).or_default();
+        if state.lan_sent {
+            return;
+        }
+        state.lan_sent = true;
+        let addrs: Vec<String> = self.swarm.listeners().filter(|a| is_lan(a)).map(|a| a.to_string()).collect();
+        if addrs.is_empty() {
+            return;
+        }
+        let mut control = self.swarm.behaviour().stream.new_control();
+        tokio::spawn(async move {
+            let _ = tokio::time::timeout(Duration::from_secs(10), async move {
+                let mut s = control.open_stream(peer, LAN_PROTOCOL).await.ok()?;
+                s.write_all(&serde_json::to_vec(&addrs).ok()?).await.ok()?;
+                s.close().await.ok()
+            })
+            .await;
+        });
     }
 
     fn on_swarm(&mut self, event: SwarmEvent<BehaviourEvent>) {
         match event {
             SwarmEvent::NewListenAddr { address, .. } => {
-                // Providers are found at the addresses they publish; publish where we listen.
+                // Providers are found at the addresses they publish. On the public network that
+                // is the relay reservation only; LAN addresses stay off the DHT.
                 let unspecified = address.iter().any(|p| matches!(p, Protocol::Ip4(ip) if ip.is_unspecified()));
-                if !unspecified {
+                let publish = if self.public { is_relayed(&address) } else { !unspecified };
+                if publish {
                     self.swarm.add_external_address(address);
-                    for t in self.serving.clone() { self.provide(t); }
+                    self.announce_soon = true;
                 }
+            }
+            SwarmEvent::ExpiredListenAddr { address, .. } => {
+                self.swarm.remove_external_address(&address);
+            }
+            SwarmEvent::ListenerClosed { listener_id, addresses, .. } => {
+                for a in &addresses { self.swarm.remove_external_address(a); }
+                self.relays.retain(|_, id| *id != listener_id);
             }
             SwarmEvent::ConnectionEstablished { peer_id, connection_id, endpoint, .. } => {
                 let addr = match &endpoint {
@@ -265,9 +454,14 @@ impl Net {
                     ConnectedPoint::Listener { send_back_addr, .. } => send_back_addr.clone(),
                 };
                 let relayed = is_relayed(&addr) || matches!(&endpoint, ConnectedPoint::Listener { local_addr, .. } if is_relayed(local_addr));
+                if !relayed && endpoint.is_dialer() {
+                    self.dialed.insert(peer_id, addr.clone());
+                }
                 let state = self.peers.entry(peer_id).or_default();
-                if relayed { state.relayed.insert(connection_id); } else { state.direct.insert(connection_id); }
-                if !relayed {
+                if relayed { state.relayed.insert(connection_id); } else { state.direct.insert(connection_id, addr.clone()); }
+                if relayed {
+                    self.send_lan(peer_id);
+                } else {
                     // The hole punch worked (or no punch was needed): the relayed path goes away.
                     for id in std::mem::take(&mut state.relayed) {
                         self.swarm.close_connection(id);
@@ -278,31 +472,50 @@ impl Net {
                 }
                 self.maybe_open(peer_id);
             }
-            SwarmEvent::ConnectionClosed { peer_id, connection_id, .. } => {
+            SwarmEvent::ConnectionClosed { peer_id, connection_id, num_established, .. } => {
+                if num_established == 0 {
+                    self.dialed.remove(&peer_id);
+                }
                 if let Some(state) = self.peers.get_mut(&peer_id) {
                     state.direct.remove(&connection_id);
                     state.relayed.remove(&connection_id);
+                    if state.relayed.is_empty() && state.direct.is_empty() {
+                        state.lan_sent = false;
+                    }
                     self.maybe_open(peer_id);
                 }
             }
+            SwarmEvent::Behaviour(BehaviourEvent::Identify(identify::Event::Received { peer_id, info, .. })) => {
+                self.maybe_reserve(peer_id, &info.protocols);
+            }
+            SwarmEvent::Behaviour(BehaviourEvent::RelayClient(relay::client::Event::ReservationReqAccepted { relay_peer_id, renewal: false, .. })) => {
+                if self.public {
+                    (self.log)(format!("network: relay reservation at {relay_peer_id}"));
+                }
+            }
             SwarmEvent::Behaviour(BehaviourEvent::Kad(kad::Event::OutboundQueryProgressed { id, result, step, .. })) => {
-                let QueryResult::GetProviders(result) = result else { return };
-                let Some(&t) = self.queries.get(&id) else { return };
-                if let Ok(GetProvidersOk::FoundProviders { providers, .. }) = result {
-                    for peer in providers {
-                        if peer == self.local { continue; }
-                        self.wanted.entry(peer).or_default().insert(t);
-                        let connected = self.peers.get(&peer).is_some_and(|s| !s.direct.is_empty() || !s.relayed.is_empty());
-                        if connected {
-                            self.maybe_open(peer);
-                        } else {
-                            // The query still holds the addresses it learnt, so dial now.
-                            let _ = self.swarm.dial(DialOpts::peer_id(peer).build());
+                match result {
+                    QueryResult::Bootstrap(_) if step.last => self.announce_soon = true,
+                    QueryResult::GetProviders(result) => {
+                        let Some(&t) = self.queries.get(&id) else { return };
+                        if let Ok(GetProvidersOk::FoundProviders { providers, .. }) = result {
+                            for peer in providers {
+                                if peer == self.local { continue; }
+                                self.wanted.entry(peer).or_default().insert(t);
+                                let connected = self.peers.get(&peer).is_some_and(|s| !s.direct.is_empty() || !s.relayed.is_empty());
+                                if connected {
+                                    self.maybe_open(peer);
+                                } else {
+                                    // The query still holds the addresses it learnt, so dial now.
+                                    let _ = self.swarm.dial(DialOpts::peer_id(peer).build());
+                                }
+                            }
+                        }
+                        if step.last {
+                            self.queries.remove(&id);
                         }
                     }
-                }
-                if step.last {
-                    self.queries.remove(&id);
+                    _ => {}
                 }
             }
             SwarmEvent::Behaviour(BehaviourEvent::Dcutr(e)) => {
@@ -341,6 +554,13 @@ impl Net {
 
     fn on_internal(&mut self, msg: Internal) {
         match msg {
+            Internal::Lan(peer, addrs) => {
+                // Only while the peer is reachable through a relay alone, and only LAN addresses.
+                let relayed_only = self.peers.get(&peer).is_some_and(|s| s.direct.is_empty() && !s.relayed.is_empty());
+                if relayed_only && !addrs.is_empty() {
+                    let _ = self.swarm.dial(DialOpts::peer_id(peer).addresses(addrs).condition(PeerCondition::Always).build());
+                }
+            }
             Internal::Inbound(peer, stream) => {
                 // Refused unless every connection to this peer is direct: nothing rides a relay.
                 if !self.direct_only(&peer) {
@@ -375,6 +595,8 @@ impl Net {
                     }
                     old.close("replaced");
                 }
+                let path = state.direct.values().next().map(|a| a.to_string()).unwrap_or_default();
+                (self.log)(format!("channel with {peer} open, direct over {path}"));
                 let (ch, events) = Channel::start(ready);
                 state.channel = Some((ch.clone(), outbound));
                 let topics = self.wanted.get(&peer).map(|t| t.iter().copied().collect()).unwrap_or_default();
@@ -463,4 +685,24 @@ pub async fn start_boot(key_file: &Path, port: u16, bind_ip: &str) -> Result<Boo
         }
     });
     Ok(BootNode { peer_id, addrs, stop })
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn every_public_bootstrap_address_parses() {
+        for a in super::PUBLIC_BOOTSTRAP {
+            assert!(a.parse::<libp2p::Multiaddr>().is_ok(), "{a}");
+        }
+    }
+
+    #[test]
+    fn public_keys_are_rehashed_multihashes() {
+        let t = super::topic("user", "alice");
+        let k = super::dht_key(&t, true);
+        assert_eq!(k.as_ref().len(), 34);
+        assert_eq!(&k.as_ref()[..2], &[0x12, 0x20]);
+        assert!(!k.as_ref().windows(32).any(|w| w == t), "the topic itself must not appear");
+        assert_eq!(super::dht_key(&t, false).as_ref(), &t);
+    }
 }
