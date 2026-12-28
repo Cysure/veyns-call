@@ -249,9 +249,14 @@ const media = (() => {
   }
 
   async function start(c) {
+    // The node can go live and pass on the other side's first chunks before the state
+    // message reaches this page. The first chunk carries the WebM header, and without it
+    // nothing after it plays, so keep what arrived early.
+    const early = queue;
     stop();
     current = c;
-    resetRemote();
+    queue = early;
+    resetRemote(true);
     try {
       stream = await navigator.mediaDevices.getUserMedia({ audio: true, video: c.video });
     } catch {
@@ -282,8 +287,8 @@ const media = (() => {
     queue = [];
   }
 
-  function resetRemote() {
-    queue = [];
+  function resetRemote(keep = false) {
+    if (!keep) queue = [];
     sb = null;
     const c = state?.call;
     if (!c || c.state !== 'live') return;
@@ -334,7 +339,9 @@ const media = (() => {
   }
 
   function receive(buf) {
-    if (!state?.call || state.call.state !== 'live') return;
+    // The node only passes media on for a live call with the verified peer, so a chunk
+    // is kept even if this page has not yet heard that the call went live.
+    if (!state?.call || state.call.state === 'ended') return;
     queue.push(buf);
     if (queue.length > 200) queue.splice(0, queue.length - 200);
     pump();

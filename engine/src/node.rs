@@ -185,7 +185,13 @@ struct Call {
     checked_them: Option<i64>,
     checked_me: Option<i64>,
     recording: Option<Rec>,
+    /// Media the answerer sent while we were still checking their palm proof. It goes to the
+    /// page only once the call is live, and is dropped with the call otherwise.
+    early: Vec<Vec<u8>>,
 }
+
+/// Up to about 15 seconds of early media is kept (chunks come every 120 ms).
+const EARLY_MEDIA_CHUNKS: usize = 128;
 
 struct State {
     store: Store,
@@ -1106,7 +1112,17 @@ impl Inner {
         c.state = "live";
         c.live_at = Some(now());
         let peer = c.peer_id.clone();
+        // The page must hear "live" before the first media frame: that frame carries the
+        // stream header, and a page that drops it plays nothing. The usual state push waits
+        // 20 ms, so this one goes out now, after the reset and ahead of any media.
         let _ = self.ws.send(WsOut::Text(json!({ "type": "media-reset" }).to_string()));
+        let live = json!({ "type": "state", "state": self.view_of(st) }).to_string();
+        let _ = self.ws.send(WsOut::Text(live));
+        if let Some(c) = st.call.as_mut() {
+            for chunk in std::mem::take(&mut c.early) {
+                let _ = self.ws.send(WsOut::Binary(chunk));
+            }
+        }
         let name = st.contact_name(&peer);
         self.event(st, "ok", format!("Call with {name} is live. Both palms verified; media is ML-KEM-768 + X25519 encrypted."));
     }
@@ -1131,7 +1147,7 @@ impl Inner {
         st.call = Some(Call {
             gen, id: s(&offer, "callId"), peer_id: peer.into(), direction: "out", state: "scanning", offer: offer.clone(), created_at: now(),
             live_at: None, end_reason: None, proofs: Map::new(), scan_id: None, ring_timer: None, presence: None, asked_me: None,
-            checked_them: None, checked_me: None, recording: None,
+            checked_them: None, checked_me: None, recording: None, early: Vec::new(),
         });
         let sid = self.scan(&mut st, "call", call_action(&offer), Job::Call { gen }, CALL_SCAN_SECONDS);
         st.call.as_mut().unwrap().scan_id = Some(sid);
@@ -1365,7 +1381,7 @@ impl Inner {
         st.call = Some(Call {
             gen, id: call_id, peer_id: ch.peer_id.clone(), direction: "in", state: "incoming", offer, created_at: now(), live_at: None,
             end_reason: None, proofs, scan_id: None, ring_timer: Some(timer), presence: None, asked_me: None, checked_them: None,
-            checked_me: None, recording: None,
+            checked_me: None, recording: None, early: Vec::new(),
         });
         let when = chrono::DateTime::from_timestamp(proof, 0).map(|t| t.with_timezone(&chrono::Local).format("%-I:%M:%S %p").to_string()).unwrap_or_default();
         self.event(&mut st, "ok", format!("{who} is calling. Their palm scan verified ({when})."));
@@ -1588,6 +1604,14 @@ impl Inner {
         // Media from anyone but the verified peer of a live call is dropped on the floor.
         if st.live().is_some_and(|c| c.peer_id == ch.peer_id) {
             let _ = self.ws.send(WsOut::Binary(chunk));
+            return;
+        }
+        // The answerer goes live, and starts sending, before we have checked their answer.
+        // Their first chunk carries the stream header, so hold on to it until we know.
+        if let Some(c) = st.call.as_mut().filter(|c| c.peer_id == ch.peer_id && c.direction == "out" && c.state == "ringing") {
+            if c.early.len() < EARLY_MEDIA_CHUNKS {
+                c.early.push(chunk);
+            }
         }
     }
 
@@ -1604,8 +1628,11 @@ impl Inner {
 
     pub(crate) fn view(&self) -> Value {
         let mut st = self.st.lock().unwrap();
+        self.view_of(&mut st)
+    }
+
+    fn view_of(&self, st: &mut State) -> Value {
         let n = now();
-        let st = &mut *st;
         let store = &st.store;
         let invites: Vec<Value> = store.invites.values().map(|i| {
             let status = if i.used_by.is_some() { "used" } else if i.expires_at <= n { "expired" } else if i.palm.is_some() { "open" } else { "scanning" };
