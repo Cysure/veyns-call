@@ -188,6 +188,44 @@ struct Call {
     /// Media the answerer sent while we were still checking their palm proof. It goes to the
     /// page only once the call is live, and is dropped with the call otherwise.
     early: Vec<Vec<u8>>,
+    media: MediaCount,
+}
+
+/// What a live call carried, for the log: if one side hears nothing, this says which way failed.
+#[derive(Default)]
+struct MediaCount {
+    live: Option<std::time::Instant>,
+    sent_chunks: u64,
+    sent_bytes: u64,
+    first_sent: Option<Duration>,
+    recv_chunks: u64,
+    recv_bytes: u64,
+    first_recv: Option<Duration>,
+    early: usize,
+}
+
+impl MediaCount {
+    fn since_live(&self) -> Duration {
+        self.live.map(|t| t.elapsed()).unwrap_or_default()
+    }
+    fn sent(&mut self, n: usize) {
+        self.sent_chunks += 1;
+        self.sent_bytes += n as u64;
+        if self.first_sent.is_none() { self.first_sent = Some(self.since_live()); }
+    }
+    fn received(&mut self, n: usize) {
+        self.recv_chunks += 1;
+        self.recv_bytes += n as u64;
+        if self.first_recv.is_none() { self.first_recv = Some(self.since_live()); }
+    }
+    fn summary(&self) -> String {
+        let at = |d: Option<Duration>| d.map(|d| format!("first after {:.2} s", d.as_secs_f64())).unwrap_or("none".into());
+        format!(
+            "{:.0} s live; sent {} chunks ({} bytes, {}); received {} chunks ({} bytes, {}, {} held while checking the answer)",
+            self.since_live().as_secs_f64(), self.sent_chunks, self.sent_bytes, at(self.first_sent),
+            self.recv_chunks, self.recv_bytes, at(self.first_recv), self.early
+        )
+    }
 }
 
 /// Up to about 15 seconds of early media is kept (chunks come every 120 ms).
@@ -252,6 +290,8 @@ pub(crate) struct Inner {
     pub(crate) ws: broadcast::Sender<WsOut>,
     push_now: tokio::sync::Notify,
     log: Arc<dyn Fn(String) + Send + Sync>,
+    reach: net::ReachMap,
+    symmetric_nat: Arc<std::sync::atomic::AtomicBool>,
 }
 
 type Res<T> = Result<T, HttpError>;
@@ -341,12 +381,16 @@ pub async fn start_node(o: Options) -> anyhow::Result<Node> {
     let me: Me = Arc::new(std::sync::RwLock::new(store.keys.clone().zip(store.card.clone())));
     let log = o.log.clone();
     let name = o.name.clone();
+    let reach: net::ReachMap = Default::default();
+    let symmetric_nat: Arc<std::sync::atomic::AtomicBool> = Default::default();
     let (net_tx, net_rx, _peer) = net::start(
         net::NetConfig {
             port: o.p2p_port,
             bootstrap: o.bootstrap.clone(),
             key_file: o.data_dir.join("p2p-key"),
             log: Arc::new(move |m| log(format!("[{name}] {m}"))),
+            reach: reach.clone(),
+            symmetric_nat: symmetric_nat.clone(),
         },
         me.clone(),
     )
@@ -381,6 +425,8 @@ pub async fn start_node(o: Options) -> anyhow::Result<Node> {
         ws,
         push_now: tokio::sync::Notify::new(),
         log: o.log.clone(),
+        reach,
+        symmetric_nat,
     });
     {
         let mut st = inner.st.lock().unwrap();
@@ -389,6 +435,8 @@ pub async fn start_node(o: Options) -> anyhow::Result<Node> {
     }
     let i = inner.clone();
     tokio::spawn(async move { i.push_loop().await });
+    let i = inner.clone();
+    tokio::spawn(async move { i.watch_loop().await });
     let i = inner.clone();
     tokio::spawn(async move { i.channels_loop(net_rx).await });
     inner.clone().recorder_next();
@@ -410,6 +458,31 @@ impl Inner {
 
     fn push(&self) {
         self.push_now.notify_one();
+    }
+
+    /// Every few seconds: refresh the page when how far we got with someone changed, and log
+    /// what a live call carried so far.
+    async fn watch_loop(self: Arc<Self>) {
+        let mut last: Vec<(net::Topic, net::Reach)> = Vec::new();
+        // Only the shown state matters for a refresh.
+        let mut tick = tokio::time::interval(Duration::from_secs(2));
+        let mut n: u64 = 0;
+        loop {
+            tick.tick().await;
+            n += 1;
+            let mut now: Vec<(net::Topic, net::Reach)> = self.reach.read().unwrap().iter().map(|(t, r)| (*t, r.best())).collect();
+            now.sort_by(|a, b| a.0.cmp(&b.0));
+            if now != last {
+                last = now;
+                self.push();
+            }
+            if n % 5 == 0 {
+                let mut st = self.st.lock().unwrap();
+                if let Some(c) = st.live() {
+                    (self.log)(format!("[{}] call media so far: {}", self.name, c.media.summary()));
+                }
+            }
+        }
     }
 
     async fn push_loop(self: Arc<Self>) {
@@ -1075,6 +1148,9 @@ impl Inner {
         for t in [c.ring_timer.take(), c.presence.take().map(|p| p.timer), c.recording.as_mut().and_then(|r| r.timer.take())].into_iter().flatten() {
             t.abort();
         }
+        if c.live_at.is_some() {
+            (self.log)(format!("[{}] call media: {}", self.name, c.media.summary()));
+        }
         let was_recording = c.recording.take().is_some_and(|r| r.state == "on");
         c.state = "ended";
         c.end_reason = Some(reason.into());
@@ -1111,6 +1187,7 @@ impl Inner {
         let Some(c) = st.call.as_mut() else { return };
         c.state = "live";
         c.live_at = Some(now());
+        c.media.live = Some(std::time::Instant::now());
         let peer = c.peer_id.clone();
         // The page must hear "live" before the first media frame: that frame carries the
         // stream header, and a page that drops it plays nothing. The usual state push waits
@@ -1119,7 +1196,9 @@ impl Inner {
         let live = json!({ "type": "state", "state": self.view_of(st) }).to_string();
         let _ = self.ws.send(WsOut::Text(live));
         if let Some(c) = st.call.as_mut() {
+            c.media.early = c.early.len();
             for chunk in std::mem::take(&mut c.early) {
+                c.media.received(chunk.len());
                 let _ = self.ws.send(WsOut::Binary(chunk));
             }
         }
@@ -1147,7 +1226,7 @@ impl Inner {
         st.call = Some(Call {
             gen, id: s(&offer, "callId"), peer_id: peer.into(), direction: "out", state: "scanning", offer: offer.clone(), created_at: now(),
             live_at: None, end_reason: None, proofs: Map::new(), scan_id: None, ring_timer: None, presence: None, asked_me: None,
-            checked_them: None, checked_me: None, recording: None, early: Vec::new(),
+            checked_them: None, checked_me: None, recording: None, early: Vec::new(), media: MediaCount::default(),
         });
         let sid = self.scan(&mut st, "call", call_action(&offer), Job::Call { gen }, CALL_SCAN_SECONDS);
         st.call.as_mut().unwrap().scan_id = Some(sid);
@@ -1381,7 +1460,7 @@ impl Inner {
         st.call = Some(Call {
             gen, id: call_id, peer_id: ch.peer_id.clone(), direction: "in", state: "incoming", offer, created_at: now(), live_at: None,
             end_reason: None, proofs, scan_id: None, ring_timer: Some(timer), presence: None, asked_me: None, checked_them: None,
-            checked_me: None, recording: None, early: Vec::new(),
+            checked_me: None, recording: None, early: Vec::new(), media: MediaCount::default(),
         });
         let when = chrono::DateTime::from_timestamp(proof, 0).map(|t| t.with_timezone(&chrono::Local).format("%-I:%M:%S %p").to_string()).unwrap_or_default();
         self.event(&mut st, "ok", format!("{who} is calling. Their palm scan verified ({when})."));
@@ -1602,7 +1681,8 @@ impl Inner {
     fn on_media(&self, ch: &Channel, chunk: Vec<u8>) {
         let mut st = self.st.lock().unwrap();
         // Media from anyone but the verified peer of a live call is dropped on the floor.
-        if st.live().is_some_and(|c| c.peer_id == ch.peer_id) {
+        if let Some(c) = st.live().filter(|c| c.peer_id == ch.peer_id) {
+            c.media.received(chunk.len());
             let _ = self.ws.send(WsOut::Binary(chunk));
             return;
         }
@@ -1618,13 +1698,35 @@ impl Inner {
     /// Outgoing media leaves only while a call is live, and only to the verified peer.
     pub(crate) fn media_out(&self, chunk: Vec<u8>) {
         let mut st = self.st.lock().unwrap();
-        let Some(peer) = st.live().map(|c| c.peer_id.clone()) else { return };
+        let Some(c) = st.live() else { return };
+        c.media.sent(chunk.len());
+        let peer = c.peer_id.clone();
         if let Some(ch) = st.channels.get(&peer) {
             ch.send_media(chunk);
         }
     }
 
     /* ------------------------------------------------------------- view */
+
+    /// Why a contact is not connected, in plain words, from how far the network got.
+    fn reach_text(&self, id: &str) -> Option<String> {
+        self.reach_text_for(&topic("inbox", id))
+    }
+
+    fn reach_text_for(&self, t: &net::Topic) -> Option<String> {
+        let r = self.reach.read().unwrap().get(t)?.best();
+        let symmetric = self.symmetric_nat.load(std::sync::atomic::Ordering::Relaxed);
+        let nat = if symmetric { " Your network gives a new port for every connection, which blocks direct links." } else { "" };
+        Some(match r {
+            net::Reach::Looking => "Looking for them on the network.".into(),
+            net::Reach::NotFound => "Not found on the network. Their app may be closed, or still starting.".into(),
+            net::Reach::Found => "Found them. Connecting.".into(),
+            net::Reach::Relayed => "Found them. Trying to open a direct connection between your two networks.".into(),
+            net::Reach::PunchFailed(_) => format!("Found them, but your two networks would not allow a direct connection, and calls never go through a relay.{nat}"),
+            net::Reach::DialFailed(why) => format!("Found them, but could not connect: {why}"),
+            net::Reach::Connected => return None,
+        })
+    }
 
     pub(crate) fn view(&self) -> Value {
         let mut st = self.st.lock().unwrap();
@@ -1641,6 +1743,7 @@ impl Inner {
         }).collect();
         let searches: Vec<Value> = st.searches.iter().rev().map(|(handle, s)| json!({
             "handle": handle, "active": s.until > n,
+            "reach": s.results.is_empty().then(|| self.reach_text_for(&topic("user", handle))).flatten(),
             "results": s.results.iter().map(|(id, card)| {
                 let mut v = card_view(card);
                 v["reachable"] = json!(st.strangers.contains_key(id));
@@ -1673,7 +1776,11 @@ impl Inner {
                 let mut v = card_view(&c.card);
                 v["via"] = json!(c.via);
                 v["addedAt"] = json!(c.added_at);
-                v["online"] = json!(st.channels.contains_key(id));
+                let online = st.channels.contains_key(id);
+                v["online"] = json!(online);
+                if !online {
+                    v["reach"] = json!(self.reach_text(id));
+                }
                 v
             }).collect::<Vec<_>>(),
             "invites": invites,

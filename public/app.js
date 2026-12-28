@@ -62,7 +62,7 @@ function renderHome() {
   $('contacts').innerHTML = contacts.map(c => `
     <li class="contact ${c.online ? 'online' : ''}">
       <img class="avatar sm" src="${esc(c.avatar)}" alt="">
-      <div class="who"><b>${esc(c.name)} <span class="mute">@${esc(c.handle || '')}</span></b><span class="mono"><span class="dot"></span>${c.online ? 'online' : 'offline'} · ✓ palm · ${esc(c.fingerprint.slice(0, 9))}</span></div>
+      <div class="who"><b>${esc(c.name)} <span class="mute">@${esc(c.handle || '')}</span></b><span class="mono"><span class="dot"></span>${c.online ? 'online' : 'offline'} · ✓ palm · ${esc(c.fingerprint.slice(0, 9))}</span>${!c.online && c.reach ? `<span class="small mute reach">${esc(c.reach)}</span>` : ''}</div>
       <button class="btn ghost icon" data-call="${esc(c.id)}" data-video="0" ${c.online ? '' : 'disabled'} title="Voice call" aria-label="Voice call ${esc(c.name)}"><svg class="ic" viewBox="0 0 24 24"><path d="M5 4h3l2 5-2.5 1.5a11 11 0 0 0 6 6L15 14l5 2v3a2 2 0 0 1-2 2A16 16 0 0 1 3 6a2 2 0 0 1 2-2z"/></svg></button>
       <button class="btn primary icon" data-call="${esc(c.id)}" data-video="1" ${c.online ? '' : 'disabled'} title="Video call" aria-label="Video call ${esc(c.name)}"><svg class="ic" viewBox="0 0 24 24"><rect x="3" y="6" width="13" height="12" rx="2"/><path d="M16 10.5l5-3v9l-5-3z"/></svg></button>
     </li>`).join('');
@@ -79,7 +79,7 @@ function renderHome() {
       : r.requested === 'sent' ? '<span class="mute small">Request sent</span>'
       : r.requested === 'scanning' ? '<span class="mute small">Waiting for your palm…</span>'
       : `<button class="btn small primary" data-connect="${esc(r.id)}" ${r.reachable ? '' : 'disabled'}>Connect with palm</button>`)).join('')
-    : `<li class="mute small">${search.active ? `Looking for @${esc(search.handle)} on the network…` : `Nobody called @${esc(search.handle)} is online right now.`}</li>`;
+    : `<li class="mute small">${search.active ? `Looking for @${esc(search.handle)} on the network…${search.reach ? ` ${esc(search.reach)}` : ''}` : `Nobody called @${esc(search.handle)} is online right now.${search.reach ? ` ${esc(search.reach)}` : ''}`}</li>`;
   $('requests-wrap').hidden = !state.requests.length;
   $('requests').innerHTML = state.requests.map(r => person(r,
     `<button class="btn small primary" data-accept="${esc(r.id)}">Accept with palm</button><button class="btn small ghost" data-ignore="${esc(r.id)}">Ignore</button>`)).join('');

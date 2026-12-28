@@ -42,6 +42,8 @@ pub struct AppPaths {
 }
 
 pub async fn start_app(paths: AppPaths, log: Arc<dyn Fn(String) + Send + Sync>) -> Result<Node> {
+    // Every line gets the local time, so a call can be matched up across two people's logs.
+    let log: Arc<dyn Fn(String) + Send + Sync> = Arc::new(move |m: String| log(format!("{} {m}", chrono::Local::now().format("%Y-%m-%d %H:%M:%S"))));
     let env = read_env_file(&paths.app_dir.join(".env"));
     let get = |k: &str| env.get(k).cloned().filter(|v| !v.is_empty());
     let issuer = get("VEYNS_ISSUER").unwrap_or("https://uae.id.veyns.io".into()).trim_end_matches('/').to_string();

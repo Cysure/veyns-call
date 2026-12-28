@@ -15,7 +15,8 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 const PORT: u16 = 7100;
-const LOG_LIMIT: u64 = 256 * 1024;
+/// The log is kept across starts and moves to engine-output.old.log past this size.
+const LOG_ROTATE: u64 = 2 * 1024 * 1024;
 
 #[link(name = "log")]
 extern "C" {
@@ -50,7 +51,10 @@ fn now() -> String {
 fn run(app_dir: PathBuf, data_dir: PathBuf) -> Result<(), String> {
     let output = data_dir.join("engine-output.log");
     let errors = data_dir.join("engine.log");
-    let _ = std::fs::write(&output, format!("{} engine starting\n", now()));
+    if std::fs::metadata(&output).map(|m| m.len() > LOG_ROTATE).unwrap_or(false) {
+        let _ = std::fs::rename(&output, data_dir.join("engine-output.old.log"));
+    }
+    append(&output, &format!("---- Palmwire {} starting", env!("CARGO_PKG_VERSION")), None);
     {
         let errors = errors.clone();
         std::panic::set_hook(Box::new(move |info| {
@@ -62,7 +66,7 @@ fn run(app_dir: PathBuf, data_dir: PathBuf) -> Result<(), String> {
     let out = output.clone();
     let log: Arc<dyn Fn(String) + Send + Sync> = Arc::new(move |m: String| {
         logcat(4, &m);
-        append(&out, &m, Some(LOG_LIMIT));
+        append(&out, &m, Some(2 * LOG_ROTATE));
     });
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()

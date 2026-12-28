@@ -96,6 +96,7 @@ label { display: block; font-size: 13px; color: var(--mute); }
 .contact { display: flex; align-items: center; gap: 12px; padding: 10px; border-radius: 14px; background: var(--bg2); border: 1px solid var(--line); }
 .contact .who { flex: 1; min-width: 0; }
 .contact .who b { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.contact .who .reach { display: block; margin-top: 2px; line-height: 1.35; white-space: normal; }
 .contact .dot { width: 8px; height: 8px; border-radius: 50%; background: #3a4058; display: inline-block; margin-right: 6px; }
 .contact.online .dot { background: var(--ok); box-shadow: 0 0 8px var(--ok); }
 .empty { color: var(--mute); padding: 16px 0 4px; }

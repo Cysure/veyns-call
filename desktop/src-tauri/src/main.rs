@@ -129,6 +129,17 @@ fn import_old_identity(data: &Path) {
     }
 }
 
+/// The engine log is kept across starts, so a call is still there to look at after Palmwire
+/// is reopened. Past 2 MB it moves to engine-output.old.log (one older file is kept).
+fn open_log(path: &Path) -> std::io::Result<fs::File> {
+    if fs::metadata(path).map(|m| m.len() > 2 * 1024 * 1024).unwrap_or(false) {
+        let _ = fs::rename(path, path.with_file_name("engine-output.old.log"));
+    }
+    let mut f = fs::OpenOptions::new().create(true).append(true).open(path)?;
+    let _ = writeln!(f, "---- Palmwire {} starting", env!("CARGO_PKG_VERSION"));
+    Ok(f)
+}
+
 fn data_dir(app: &tauri::AppHandle) -> Result<PathBuf, String> {
     // PALMWIRE_HOME moves the data folder elsewhere, for testing beside a real install.
     let data = match std::env::var_os("PALMWIRE_HOME") {
@@ -149,7 +160,7 @@ fn start_engine(app: &tauri::AppHandle) -> Result<tokio::sync::oneshot::Sender<(
     };
     let data = data_dir(app)?;
     import_old_identity(&data);
-    let log = Arc::new(Mutex::new(fs::File::create(data.join("engine-output.log")).map_err(|e| e.to_string())?));
+    let log = Arc::new(Mutex::new(open_log(&data.join("engine-output.log")).map_err(|e| e.to_string())?));
     let (ready_tx, ready_rx) = mpsc::channel::<Result<(), String>>();
     let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
     thread::spawn(move || {

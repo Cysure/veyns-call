@@ -121,12 +121,49 @@ pub struct NewChannel {
     pub topics: Vec<Topic>,
 }
 
+/// How far we got towards each topic we look for, for the page to show (see `Reach`).
+pub type ReachMap = Arc<RwLock<HashMap<Topic, TopicReach>>>;
+
+/// One topic can be served by several peers (an old record of a reinstalled app, say), so
+/// each peer keeps its own state and the page is shown the one that got furthest.
+#[derive(Clone, Debug, PartialEq, Default)]
+pub struct TopicReach {
+    pub searched: bool,
+    pub peers: HashMap<PeerId, Reach>,
+}
+
+impl TopicReach {
+    pub fn best(&self) -> Reach {
+        let rank = |r: &Reach| match r {
+            Reach::Looking => 0, Reach::NotFound => 1, Reach::DialFailed(_) => 2, Reach::Found => 3,
+            Reach::Relayed => 4, Reach::PunchFailed(_) => 5, Reach::Connected => 6,
+        };
+        let fallback = if self.searched { Reach::NotFound } else { Reach::Looking };
+        self.peers.values().max_by_key(|r| rank(r)).cloned().unwrap_or(fallback)
+    }
+}
+
+/// Where an attempt to reach someone stands. The page shows it while they are not connected.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Reach {
+    Looking,
+    NotFound,
+    Found,
+    Relayed,
+    PunchFailed(String),
+    DialFailed(String),
+    Connected,
+}
+
 pub struct NetConfig {
     pub port: u16,
     /// Local meeting point addresses. Empty means the public network.
     pub bootstrap: Vec<Multiaddr>,
     pub key_file: std::path::PathBuf,
     pub log: Arc<dyn Fn(String) + Send + Sync>,
+    pub reach: ReachMap,
+    /// Set once this network is seen to change our port per destination (symmetric NAT).
+    pub symmetric_nat: Arc<std::sync::atomic::AtomicBool>,
 }
 
 #[derive(NetworkBehaviour)]
@@ -292,6 +329,7 @@ pub async fn start(cfg: NetConfig, me: Me) -> Result<(mpsc::UnboundedSender<Comm
         looking: HashSet::new(), wanted: HashMap::new(), queries: HashMap::new(), dialed: HashMap::new(),
         relays: HashMap::new(), relays_tried: HashSet::new(), announce_soon: false, int_tx, new_tx,
         port: cfg.port, interfaces: HashMap::new(),
+        reach: cfg.reach, symmetric_nat: cfg.symmetric_nat, seen_from_outside: HashMap::new(), dial_errors_logged: HashSet::new(),
     };
     net.follow_interfaces();
     if public {
@@ -329,6 +367,12 @@ struct Net {
     port: u16,
     /// On Android: one listener per local IPv4 address.
     interfaces: HashMap<Ipv4Addr, ListenerId>,
+    reach: ReachMap,
+    symmetric_nat: Arc<std::sync::atomic::AtomicBool>,
+    /// The public IP and ports other peers see our QUIC socket at.
+    seen_from_outside: HashMap<Ipv4Addr, HashSet<u16>>,
+    /// Each distinct dial error is logged once (stale DHT records repeat them many times).
+    dial_errors_logged: HashSet<String>,
 }
 
 impl Net {
@@ -355,6 +399,40 @@ impl Net {
                 Ok(id) => { self.interfaces.insert(ip, id); }
                 Err(e) => (self.log)(format!("network: cannot listen on {ip}: {e}")),
             }
+        }
+    }
+
+    /// Records how far we got with a peer, under every topic we found them by.
+    fn set_reach(&self, peer: &PeerId, r: Reach) {
+        let Some(topics) = self.wanted.get(peer) else { return };
+        let mut map = self.reach.write().unwrap();
+        for t in topics {
+            let slot = map.entry(*t).or_default().peers.entry(*peer).or_insert(Reach::Found);
+            // A failed punch stays shown while the relayed link lingers, until something better.
+            if !(matches!(slot, Reach::PunchFailed(_)) && r == Reach::Relayed) {
+                *slot = r.clone();
+            }
+        }
+    }
+
+    fn wanted_peer(&self, peer: &PeerId) -> bool {
+        self.wanted.get(peer).is_some_and(|t| !t.is_empty())
+    }
+
+    /// Notes the address a peer sees us at. One QUIC socket seen at two ports means the
+    /// router hands out a new port per destination, which defeats hole punching.
+    fn seen_at(&mut self, by: PeerId, addr: &Multiaddr) {
+        if FOLLOW_INTERFACES || is_relayed(addr) || !is_public_ip(addr) {
+            return;
+        }
+        let (Some(ip), Some(port)) = (ip4_of(addr), addr.iter().find_map(|p| if let Protocol::Udp(port) = p { Some(port) } else { None })) else { return };
+        let ports = self.seen_from_outside.entry(ip).or_default();
+        if !ports.insert(port) {
+            return;
+        }
+        (self.log)(format!("network: {by} sees us at {ip}:{port}"));
+        if ports.len() == 2 && !self.symmetric_nat.swap(true, std::sync::atomic::Ordering::Relaxed) {
+            (self.log)("network: this network gives us a new port for each peer (symmetric NAT); direct connections to people on other networks will likely fail".into());
         }
     }
 
@@ -386,7 +464,10 @@ impl Net {
                     None | Some(Command::Shutdown) => break,
                     Some(Command::Join { topic, server, client }) => {
                         if server && self.serving.insert(topic) { self.provide(topic); }
-                        if client && self.looking.insert(topic) { self.look(topic); }
+                        if client && self.looking.insert(topic) {
+                            self.reach.write().unwrap().entry(topic).or_default();
+                            self.look(topic);
+                        }
                     }
                     Some(Command::Leave { topic }) => {
                         if self.serving.remove(&topic) {
@@ -394,6 +475,7 @@ impl Net {
                             self.swarm.behaviour_mut().kad.stop_providing(&key);
                         }
                         self.looking.remove(&topic);
+                        self.reach.write().unwrap().remove(&topic);
                         for set in self.wanted.values_mut() { set.remove(&topic); }
                     }
                 },
@@ -456,6 +538,10 @@ impl Net {
             return;
         }
         state.lan_sent = true;
+        // Test switch: act as if the two peers were on different networks.
+        if std::env::var_os("PALMWIRE_NO_LAN").is_some() {
+            return;
+        }
         let addrs: Vec<String> = self.swarm.listeners().filter(|a| is_lan(a)).map(|a| a.to_string()).collect();
         if addrs.is_empty() {
             return;
@@ -499,6 +585,14 @@ impl Net {
                 if !relayed && endpoint.is_dialer() {
                     self.dialed.insert(peer_id, addr.clone());
                 }
+                if self.wanted_peer(&peer_id) {
+                    if relayed {
+                        (self.log)(format!("network: reached {peer_id} through a relay, trying a direct connection"));
+                        self.set_reach(&peer_id, Reach::Relayed);
+                    } else {
+                        (self.log)(format!("network: direct connection to {peer_id} over {addr}"));
+                    }
+                }
                 let state = self.peers.entry(peer_id).or_default();
                 if relayed { state.relayed.insert(connection_id); } else { state.direct.insert(connection_id, addr.clone()); }
                 if relayed {
@@ -527,7 +621,19 @@ impl Net {
                     self.maybe_open(peer_id);
                 }
             }
+            SwarmEvent::OutgoingConnectionError { peer_id: Some(peer), error, .. } if self.wanted_peer(&peer) => {
+                let connected = self.peers.get(&peer).is_some_and(|s| !s.direct.is_empty() || !s.relayed.is_empty());
+                let line = format!("network: could not dial {peer}: {error}");
+                if self.dial_errors_logged.insert(line.clone()) {
+                    (self.log)(line);
+                }
+                if !connected {
+                    let short = error.to_string().lines().next().unwrap_or_default().chars().take(160).collect();
+                    self.set_reach(&peer, Reach::DialFailed(short));
+                }
+            }
             SwarmEvent::Behaviour(BehaviourEvent::Identify(identify::Event::Received { peer_id, info, .. })) => {
+                self.seen_at(peer_id, &info.observed_addr);
                 self.maybe_reserve(peer_id, &info.protocols);
             }
             SwarmEvent::Behaviour(BehaviourEvent::RelayClient(relay::client::Event::ReservationReqAccepted { relay_peer_id, renewal: false, .. })) => {
@@ -543,28 +649,52 @@ impl Net {
                         if let Ok(GetProvidersOk::FoundProviders { providers, .. }) = result {
                             for peer in providers {
                                 if peer == self.local { continue; }
-                                self.wanted.entry(peer).or_default().insert(t);
+                                let new = self.wanted.entry(peer).or_default().insert(t);
+                                if new {
+                                    let line = format!("network: found {peer} in the DHT, connecting");
+                                    if self.dial_errors_logged.insert(line.clone()) {
+                                        (self.log)(line);
+                                    }
+                                    self.reach.write().unwrap().entry(t).or_default().peers.entry(peer).or_insert(Reach::Found);
+                                }
                                 let connected = self.peers.get(&peer).is_some_and(|s| !s.direct.is_empty() || !s.relayed.is_empty());
                                 if connected {
                                     self.maybe_open(peer);
                                 } else {
                                     // The query still holds the addresses it learnt, so dial now.
-                                    let _ = self.swarm.dial(DialOpts::peer_id(peer).build());
+                                    if let Err(e) = self.swarm.dial(DialOpts::peer_id(peer).build()) {
+                                        let line = format!("network: could not dial {peer}: {e}");
+                                        if self.dial_errors_logged.insert(line.clone()) {
+                                            (self.log)(line);
+                                        }
+                                        self.set_reach(&peer, Reach::DialFailed(e.to_string()));
+                                    }
                                 }
                             }
                         }
                         if step.last {
                             self.queries.remove(&id);
+                            if let Some(r) = self.reach.write().unwrap().get_mut(&t) {
+                                r.searched = true;
+                            }
                         }
                     }
                     _ => {}
                 }
             }
-            SwarmEvent::Behaviour(BehaviourEvent::Dcutr(e)) => {
-                if let Err(error) = e.result {
-                    (self.log)(format!("hole punch to {} failed: {error}", e.remote_peer_id));
+            SwarmEvent::Behaviour(BehaviourEvent::Dcutr(e)) => match e.result {
+                Ok(_) => (self.log)(format!("network: hole punch to {} worked", e.remote_peer_id)),
+                Err(error) => {
+                    let mut why = error.to_string();
+                    let mut src: Option<&dyn std::error::Error> = std::error::Error::source(&error);
+                    while let Some(inner) = src {
+                        why.push_str(&format!(": {inner}"));
+                        src = inner.source();
+                    }
+                    (self.log)(format!("network: hole punch to {} failed: {why}", e.remote_peer_id));
+                    self.set_reach(&e.remote_peer_id, Reach::PunchFailed(why));
                 }
-            }
+            },
             _ => {}
         }
     }
@@ -643,6 +773,7 @@ impl Net {
                 state.channel = Some((ch.clone(), outbound));
                 let topics = self.wanted.get(&peer).map(|t| t.iter().copied().collect()).unwrap_or_default();
                 let _ = self.new_tx.send(NewChannel { channel: ch, events, topics });
+                self.set_reach(&peer, Reach::Connected);
             }
         }
     }
