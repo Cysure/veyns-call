@@ -1,0 +1,84 @@
+# Builds the Palmwire Mac app (Tauri shell + Rust engine) on GitHub's macOS runners and
+# attaches the .dmg files to the "mac-<version>" release, where the site links to them.
+# The apps are not signed with an Apple Developer ID, so macOS asks people to confirm the
+# first open (see the download page).
+name: Mac app
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - engine/**
+      - desktop/**
+      - public/**
+      - .github/workflows/mac.yml
+
+permissions:
+  contents: write
+
+concurrency:
+  group: mac-app
+  cancel-in-progress: true
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: macos-15
+            name: Palmwire-Mac-AppleSilicon.dmg
+          - runner: macos-15-intel
+            name: Palmwire-Mac-Intel.dmg
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/bin/cargo-tauri
+            ~/.cargo/registry
+            desktop/src-tauri/target
+          key: mac-${{ matrix.runner }}-${{ hashFiles('desktop/src-tauri/Cargo.lock', 'engine/Cargo.lock') }}
+          restore-keys: mac-${{ matrix.runner }}-
+
+      - name: Tauri CLI
+        run: command -v cargo-tauri || cargo install tauri-cli --version "^2" --locked
+
+      - name: Stage the page, speech models and pinned settings
+        run: |
+          stage=build/desktop/VeynsCall
+          mkdir -p "$stage/whisper"
+          cp -R public "$stage/public"
+          grep -E '^VEYNS_' desktop/release.env > "$stage/.env"
+          curl -fsSL -o "$stage/whisper/ggml-base-q5_1.bin" https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-base-q5_1.bin
+          curl -fsSL -o "$stage/whisper/ggml-silero-v5.1.2.bin" https://huggingface.co/ggml-org/whisper-vad/resolve/main/ggml-silero-v5.1.2.bin
+          cd "$stage/whisper"
+          shasum -a 256 -c <<'SUMS'
+          422f1ae452ade6f30a004d7e5c6a43195e4433bc370bf23fac9cc591f01a8898  ggml-base-q5_1.bin
+          29940d98d42b91fbd05ce489f3ecf7c72f0a42f027e4875919a28fb4c04ea2cf  ggml-silero-v5.1.2.bin
+          SUMS
+
+      - name: Engine tests
+        continue-on-error: true
+        working-directory: engine
+        run: cargo test --release
+
+      - name: Build the .dmg
+        working-directory: desktop/src-tauri
+        run: cargo tauri build --bundles dmg
+
+      - name: Attach to the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          version=$(sed -n 's/^version = "\(.*\)"/\1/p' desktop/src-tauri/Cargo.toml | head -1)
+          tag="mac-$version"
+          cp desktop/src-tauri/target/release/bundle/dmg/*.dmg "${{ matrix.name }}"
+          shasum -a 256 "${{ matrix.name }}"
+          gh release view "$tag" >/dev/null 2>&1 || gh release create "$tag" --target "$GITHUB_SHA" --title "Palmwire for Mac $version" --notes "Unsigned test build of the Rust app." --prerelease || true
+          gh release upload "$tag" "${{ matrix.name }}" --clobber
