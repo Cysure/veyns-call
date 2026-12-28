@@ -1,0 +1,22 @@
+[package]
+name = "palmwire-android"
+version = "0.3.0"
+edition = "2021"
+publish = false
+
+# The phone app's engine: the same Rust engine as the laptop app, built as a native library
+# the Android app loads. Speech-to-text (whisper) is left out on the phone.
+[lib]
+name = "palmwire"
+crate-type = ["cdylib"]
+path = "src/lib.rs"
+
+[dependencies]
+palmwire-engine = { path = "../../engine", default-features = false }
+jni = "0.21"
+tokio = { version = "1", features = ["rt-multi-thread"] }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+strip = true

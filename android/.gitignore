@@ -6,3 +6,6 @@ app/libnode/
 app/src/main/assets/nodejs-project.zip
 local.properties
 keystore/
+engine/target/
+app/src/main/jniLibs/
+app/src/main/assets/engine.zip

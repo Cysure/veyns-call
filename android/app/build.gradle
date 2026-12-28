@@ -2,7 +2,8 @@ plugins {
     id 'com.android.application'
 }
 
-// The phone app runs the same Palmwire engine as the laptop app, inside Node.js for mobile.
+// The phone app runs the same Rust engine as the laptop app, as the native library
+// libpalmwire.so, which scripts/build-android.ps1 builds into src/main/jniLibs.
 android {
     namespace 'io.palmwire.app'
     compileSdk 34
@@ -12,12 +13,9 @@ android {
         applicationId 'io.palmwire.app'
         minSdk 26
         targetSdk 34
-        versionCode 11
-        versionName '0.2.0'
+        versionCode 12
+        versionName '0.3.0'
         ndk { abiFilters 'arm64-v8a' }
-        externalNativeBuild {
-            cmake { arguments '-DANDROID_STL=c++_shared' }
-        }
     }
 
     signingConfigs {
@@ -34,14 +32,6 @@ android {
             minifyEnabled false
             signingConfig signingConfigs.release
         }
-    }
-
-    externalNativeBuild {
-        cmake { path 'src/main/cpp/CMakeLists.txt'; version '3.22.1' }
-    }
-
-    sourceSets {
-        main { jniLibs.srcDirs = ['libnode/bin/'] }
     }
 
     // The engine zip is already compressed; storing it as is keeps start-up fast.

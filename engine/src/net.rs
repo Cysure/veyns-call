@@ -221,10 +221,16 @@ pub async fn start(cfg: NetConfig, me: Me) -> Result<(mpsc::UnboundedSender<Comm
     };
     let key = load_or_create_key(&cfg.key_file)?;
     let local = key.public().to_peer_id();
-    let mut swarm = SwarmBuilder::with_existing_identity(key)
+    let swarm = SwarmBuilder::with_existing_identity(key)
         .with_tokio()
-        .with_quic()
-        .with_dns()?
+        .with_quic();
+    // Android has no /etc/resolv.conf, so the phone asks Cloudflare's resolver directly. DNS is
+    // only used here to look up the public bootstrap peers.
+    #[cfg(target_os = "android")]
+    let swarm = swarm.with_dns_config(libp2p::dns::ResolverConfig::cloudflare(), Default::default());
+    #[cfg(not(target_os = "android"))]
+    let swarm = swarm.with_dns()?;
+    let mut swarm = swarm
         .with_relay_client(noise::Config::new, yamux::Config::default)?
         .with_behaviour(|k, relay_client| Behaviour {
             kad: {
@@ -247,7 +253,9 @@ pub async fn start(cfg: NetConfig, me: Me) -> Result<(mpsc::UnboundedSender<Comm
         .with_swarm_config(|c| c.with_idle_connection_timeout(Duration::from_secs(90)))
         .build();
 
-    swarm.listen_on(format!("/ip4/0.0.0.0/udp/{}/quic-v1", cfg.port).parse()?).context("listen")?;
+    if !FOLLOW_INTERFACES {
+        swarm.listen_on(format!("/ip4/0.0.0.0/udp/{}/quic-v1", cfg.port).parse()?).context("listen")?;
+    }
     let mut control = swarm.behaviour().stream.new_control();
     let mut incoming = control.accept(CALL_PROTOCOL).expect("one listener");
     let mut lan_in = control.accept(LAN_PROTOCOL).expect("one listener");
@@ -283,7 +291,9 @@ pub async fn start(cfg: NetConfig, me: Me) -> Result<(mpsc::UnboundedSender<Comm
         swarm, local, me, log: cfg.log, public, pace, bootstrap, peers: HashMap::new(), serving: HashSet::new(),
         looking: HashSet::new(), wanted: HashMap::new(), queries: HashMap::new(), dialed: HashMap::new(),
         relays: HashMap::new(), relays_tried: HashSet::new(), announce_soon: false, int_tx, new_tx,
+        port: cfg.port, interfaces: HashMap::new(),
     };
+    net.follow_interfaces();
     if public {
         (net.log)("network: public libp2p DHT".into());
     }
@@ -315,9 +325,39 @@ struct Net {
     announce_soon: bool,
     int_tx: mpsc::UnboundedSender<Internal>,
     new_tx: mpsc::UnboundedSender<NewChannel>,
+    /// QUIC port asked for (0 picks one per listener).
+    port: u16,
+    /// On Android: one listener per local IPv4 address.
+    interfaces: HashMap<Ipv4Addr, ListenerId>,
 }
 
 impl Net {
+    /// Android forbids the netlink watch libp2p uses to follow a 0.0.0.0 listener, so on the
+    /// phone there is one listener per local IPv4 address, checked every few seconds as the
+    /// phone moves between Wi-Fi and mobile data.
+    fn follow_interfaces(&mut self) {
+        if !FOLLOW_INTERFACES {
+            return;
+        }
+        let now = local_ipv4s();
+        let gone: Vec<Ipv4Addr> = self.interfaces.keys().filter(|ip| !now.contains(ip)).copied().collect();
+        for ip in gone {
+            if let Some(id) = self.interfaces.remove(&ip) {
+                self.swarm.remove_listener(id);
+            }
+        }
+        for ip in now {
+            if self.interfaces.contains_key(&ip) {
+                continue;
+            }
+            let addr = Multiaddr::empty().with(Protocol::Ip4(ip)).with(Protocol::Udp(self.port)).with(Protocol::QuicV1);
+            match self.swarm.listen_on(addr) {
+                Ok(id) => { self.interfaces.insert(ip, id); }
+                Err(e) => (self.log)(format!("network: cannot listen on {ip}: {e}")),
+            }
+        }
+    }
+
     fn connect_bootstrap(&mut self) {
         for addr in self.bootstrap.clone() {
             if let Some(peer) = peer_of(&addr) {
@@ -337,6 +377,7 @@ impl Net {
         let mut look = tokio::time::interval(self.pace.look);
         let mut reboot = tokio::time::interval(Duration::from_secs(60));
         let mut soon = tokio::time::interval(Duration::from_secs(5));
+        let mut interfaces = tokio::time::interval(Duration::from_secs(5));
         reboot.tick().await;
         loop {
             tokio::select! {
@@ -358,6 +399,7 @@ impl Net {
                 },
                 Some(msg) = internal.recv() => self.on_internal(msg),
                 _ = provide.tick() => { for t in self.serving.clone() { self.provide(t); } }
+                _ = interfaces.tick(), if FOLLOW_INTERFACES => self.follow_interfaces(),
                 _ = soon.tick() => {
                     if std::mem::take(&mut self.announce_soon) { for t in self.serving.clone() { self.provide(t); } }
                 }
@@ -705,4 +747,43 @@ mod tests {
         assert!(!k.as_ref().windows(32).any(|w| w == t), "the topic itself must not appear");
         assert_eq!(super::dht_key(&t, false).as_ref(), &t);
     }
+}
+
+/// See `Net::follow_interfaces`.
+const FOLLOW_INTERFACES: bool = cfg!(target_os = "android");
+
+/// The phone's usable IPv4 addresses (up, not loopback, not link-local).
+#[cfg(target_os = "android")]
+fn local_ipv4s() -> HashSet<Ipv4Addr> {
+    let mut out = HashSet::new();
+    let mut head: *mut libc::ifaddrs = std::ptr::null_mut();
+    // SAFETY: getifaddrs fills a list we walk read-only and free once.
+    unsafe {
+        if libc::getifaddrs(&mut head) != 0 {
+            return out;
+        }
+        let mut at = head;
+        while !at.is_null() {
+            let ifa = &*at;
+            at = ifa.ifa_next;
+            if ifa.ifa_addr.is_null() || (*ifa.ifa_addr).sa_family as i32 != libc::AF_INET {
+                continue;
+            }
+            if ifa.ifa_flags & (libc::IFF_UP as u32) == 0 {
+                continue;
+            }
+            let sin = &*(ifa.ifa_addr as *const libc::sockaddr_in);
+            let ip = Ipv4Addr::from(u32::from_be(sin.sin_addr.s_addr));
+            if !ip.is_loopback() && !ip.is_link_local() && !ip.is_unspecified() {
+                out.insert(ip);
+            }
+        }
+        libc::freeifaddrs(head);
+    }
+    out
+}
+
+#[cfg(not(target_os = "android"))]
+fn local_ipv4s() -> HashSet<Ipv4Addr> {
+    HashSet::new()
 }

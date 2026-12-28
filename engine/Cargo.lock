@@ -2471,6 +2471,7 @@ dependencies = [
  "hmac",
  "hound",
  "indexmap",
+ "libc",
  "libp2p",
  "libp2p-stream",
  "ml-dsa",

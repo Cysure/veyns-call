@@ -11,17 +11,14 @@ import java.util.zip.ZipEntry;
 import java.util.zip.ZipInputStream;
 
 /**
- * Runs the Palmwire engine (the same code as the laptop app) inside Node.js for mobile.
- * The engine is unpacked from the APK once per app version. The person's identity and
- * recordings live in a separate folder, so an update never touches them.
+ * Runs the Palmwire engine, the same Rust engine as the laptop app, from the app's native
+ * library (libpalmwire.so). Its page and settings are unpacked from the APK once per app
+ * version. The person's identity and recordings live in a separate folder, so an update
+ * never touches them.
  */
-final class NodeRunner {
-    static {
-        System.loadLibrary("native-lib");
-    }
-
-    private static native String loadNode();
-    private static native int startNode(String[] arguments);
+final class EngineRunner {
+    /** Starts the engine and blocks; returns why it stopped, or null. */
+    private static native String run(String appDir, String dataDir);
 
     private static boolean started;
 
@@ -40,21 +37,17 @@ final class NodeRunner {
                 note(errors, "Could not unpack the engine: " + e);
                 return;
             }
-            Diagnostics.step(context, "engine unpacked, loading Node.js");
-            String loadError = loadNode();
-            if (loadError != null) {
-                note(errors, "Could not load Node.js: " + loadError);
+            Diagnostics.step(context, "engine unpacked, loading the engine library");
+            try {
+                System.loadLibrary("palmwire");
+            } catch (Throwable e) {
+                note(errors, "Could not load the engine library: " + e);
                 return;
             }
-            Diagnostics.step(context, "Node.js loaded, starting engine");
-            int code = startNode(new String[] {
-                "node",
-                new File(engine, "main.mjs").getAbsolutePath(),
-                data.getAbsolutePath(),
-                context.getApplicationInfo().nativeLibraryDir,
-            });
-            note(errors, "The engine stopped (exit code " + code + ").");
-        }, "palmwire-node").start();
+            Diagnostics.step(context, "engine library loaded, starting engine");
+            String why = run(engine.getAbsolutePath(), data.getAbsolutePath());
+            note(errors, "The engine stopped" + (why == null ? "." : ": " + why));
+        }, "palmwire-engine").start();
     }
 
     /** Appends a line to the log the app shows if the engine never comes up. */
@@ -72,7 +65,7 @@ final class NodeRunner {
         deleteTree(engine);
         engine.mkdirs();
         byte[] buf = new byte[1 << 16];
-        try (InputStream raw = context.getAssets().open("nodejs-project.zip");
+        try (InputStream raw = context.getAssets().open("engine.zip");
              ZipInputStream zip = new ZipInputStream(raw)) {
             ZipEntry entry;
             String root = engine.getCanonicalPath() + File.separator;
