@@ -2,6 +2,9 @@
 # attaches the .dmg files to the "mac-<version>" release, where the site links to them.
 # The apps are not signed with an Apple Developer ID, so macOS asks people to confirm the
 # first open (see the download page).
+# GitHub's Apple Silicon runners are sometimes all busy, and a job that no runner picks up
+# is cancelled with no steps run. Run the workflow again (Actions tab, Run workflow) when
+# that happens; the Intel job is unaffected.
 name: Mac app
 
 on:
