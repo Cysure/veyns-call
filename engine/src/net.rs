@@ -27,7 +27,10 @@
 //! Direct connections only. Peers behind NAT reach each other through hole punching (DCUtR).
 //! A relay (circuit relay v2: public relays, or the boot node) is used for exactly one thing:
 //! to carry the few small messages that coordinate the hole punch, plus a short list of the
-//! peer's LAN addresses so that two devices on one network can connect without a punch. The
+//! peer's own direct addresses (LAN, a port the router opened for us over UPnP or NAT-PMP,
+//! global IPv6, the public address other peers see us at). Both sides then dial each other's
+//! list at the same moment, again every few seconds for a while. That gets through most home
+//! routers even where DCUtR alone fails, and IPv6 needs no NAT traversal at all. The
 //! call protocol is never opened or accepted while a peer has any relayed connection, and a
 //! relayed connection is closed as soon as a direct one exists. So no call data, signalling
 //! or media, ever crosses a relay. If hole punching fails, the two people cannot call; there
@@ -43,13 +46,13 @@ use libp2p::core::ConnectedPoint;
 use libp2p::kad::{self, store::MemoryStore, GetProvidersOk, QueryResult, RecordKey};
 use libp2p::multiaddr::Protocol;
 use libp2p::swarm::{dial_opts::{DialOpts, PeerCondition}, ConnectionId, NetworkBehaviour, SwarmEvent};
-use libp2p::{dcutr, identify, identity, noise, ping, relay, yamux, Multiaddr, PeerId, StreamProtocol, Swarm, SwarmBuilder};
+use libp2p::{dcutr, identify, identity, noise, ping, relay, tcp, upnp, yamux, Multiaddr, PeerId, StreamProtocol, Swarm, SwarmBuilder};
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
-use std::net::Ipv4Addr;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::path::Path;
 use std::sync::{Arc, RwLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
 use tokio_util::compat::FuturesAsyncReadCompatExt;
 
@@ -60,7 +63,7 @@ const IDENTIFY_PROTOCOL: &str = "/palmwire/id/1";
 /// The public IPFS/libp2p DHT and the identify protocol its peers speak.
 pub const PUBLIC_KAD_PROTOCOL: StreamProtocol = StreamProtocol::new("/ipfs/kad/1.0.0");
 const PUBLIC_IDENTIFY_PROTOCOL: &str = "/ipfs/id/1.0.0";
-/// Sent over a relayed connection only: our LAN addresses, so peers on one network skip the punch.
+/// Sent over a relayed connection only: our direct addresses, so both sides can dial each other.
 const LAN_PROTOCOL: StreamProtocol = StreamProtocol::new("/palmwire/lan/1");
 const HOP_PROTOCOL: StreamProtocol = StreamProtocol::new("/libp2p/circuit/relay/0.2.0/hop");
 /// Public relay reservations to hold at once.
@@ -85,7 +88,53 @@ struct Pace {
     look: Duration,
 }
 const LOCAL_PACE: Pace = Pace { provide: Duration::from_secs(30), look: Duration::from_secs(5) };
-const PUBLIC_PACE: Pace = Pace { provide: Duration::from_secs(600), look: Duration::from_secs(20) };
+const PUBLIC_PACE: Pace = Pace { provide: Duration::from_secs(120), look: Duration::from_secs(15) };
+/// After joining a topic, a search that found nobody is repeated at the short tick for this long.
+const FAST_LOOK_FOR: Duration = Duration::from_secs(120);
+/// Rounds of dialling the other side's direct addresses, one every RETRY_EVERY.
+const DIRECT_ROUNDS: u8 = 8;
+const RETRY_EVERY: Duration = Duration::from_secs(8);
+/// Times the relayed link is dropped and made again after a failed hole punch, for a new punch.
+const PUNCH_ROUNDS: u8 = 2;
+/// Hyperswarm-style punch for one router that changes ports (see `Nat`): the side behind it
+/// dials from this many sockets at once, and the other side probes this many random ports of
+/// its public IP every round. A probe that hits one of those ports opens the way for that
+/// socket's next QUIC packet.
+const PUNCH_SOCKETS: usize = 64;
+const PROBES_PER_ROUND: usize = 1500;
+
+/// How a peer's router treats ports, as the peer sent it with its addresses.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Nat {
+    /// A new public port for each destination, at this public IP.
+    Symmetric(Ipv4Addr),
+    /// One public port for every destination: this one.
+    Cone(std::net::SocketAddrV4),
+}
+
+impl Nat {
+    fn parse(s: &str) -> Option<Nat> {
+        let rest = s.strip_prefix("nat:")?;
+        if let Some(ip) = rest.strip_prefix("symmetric:") {
+            return ip.parse().ok().map(Nat::Symmetric);
+        }
+        rest.strip_prefix("cone:")?.parse().ok().map(Nat::Cone)
+    }
+
+    fn text(&self) -> String {
+        match self {
+            Nat::Symmetric(ip) => format!("nat:symmetric:{ip}"),
+            Nat::Cone(a) => format!("nat:cone:{a}"),
+        }
+    }
+}
+
+/// A random port above 1023, without a dependency: getrandom is already in the tree.
+fn random_port() -> u16 {
+    let mut b = [0u8; 2];
+    let _ = getrandom::getrandom(&mut b);
+    1024 + (u16::from_le_bytes(b) % (65535 - 1024))
+}
 
 pub type Topic = [u8; 32];
 
@@ -136,7 +185,7 @@ impl TopicReach {
     pub fn best(&self) -> Reach {
         let rank = |r: &Reach| match r {
             Reach::Looking => 0, Reach::NotFound => 1, Reach::DialFailed(_) => 2, Reach::Found => 3,
-            Reach::Relayed => 4, Reach::PunchFailed(_) => 5, Reach::Connected => 6,
+            Reach::Relayed => 4, Reach::PunchFailed(_) | Reach::BothSymmetric => 5, Reach::Connected => 6,
         };
         let fallback = if self.searched { Reach::NotFound } else { Reach::Looking };
         self.peers.values().max_by_key(|r| rank(r)).cloned().unwrap_or(fallback)
@@ -146,6 +195,8 @@ impl TopicReach {
 /// Where an attempt to reach someone stands. The page shows it while they are not connected.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Reach {
+    /// Both routers give a new port for every destination: no direct path exists.
+    BothSymmetric,
     Looking,
     NotFound,
     Found,
@@ -174,6 +225,7 @@ struct Behaviour {
     relay_client: relay::client::Behaviour,
     dcutr: dcutr::Behaviour,
     stream: libp2p_stream::Behaviour,
+    upnp: upnp::tokio::Behaviour,
 }
 
 pub fn load_or_create_key(path: &Path) -> Result<identity::Keypair> {
@@ -225,6 +277,31 @@ fn is_public_ip(addr: &Multiaddr) -> bool {
     ip4_of(addr).is_some_and(|ip| !(ip.is_private() || ip.is_loopback() || ip.is_link_local() || ip.is_unspecified()))
 }
 
+fn ip6_of(addr: &Multiaddr) -> Option<Ipv6Addr> {
+    addr.iter().find_map(|p| if let Protocol::Ip6(ip) = p { Some(ip) } else { None })
+}
+
+/// A global unicast IPv6 address (2000::/3), the only IPv6 kind worth handing to a peer elsewhere.
+fn is_global6(ip: &Ipv6Addr) -> bool {
+    (ip.segments()[0] & 0xe000) == 0x2000
+}
+
+/// An address we may hand to a peer over the relay, or dial when a peer hands it to us:
+/// QUIC or TCP, not relayed, at a LAN, public IPv4 or global IPv6 address.
+fn is_direct_candidate(addr: &Multiaddr) -> bool {
+    let transport = addr.iter().any(|p| matches!(p, Protocol::QuicV1 | Protocol::Tcp(_)));
+    let ip_ok = match (ip4_of(addr), ip6_of(addr)) {
+        (Some(ip), _) => !ip.is_unspecified() && !ip.is_broadcast() && !ip.is_multicast(),
+        (None, Some(ip)) => is_global6(&ip),
+        _ => false,
+    };
+    transport && ip_ok && !is_relayed(addr)
+}
+
+fn ip_of(addr: &Multiaddr) -> Option<IpAddr> {
+    ip4_of(addr).map(IpAddr::V4).or_else(|| ip6_of(addr).map(IpAddr::V6))
+}
+
 /// Ties the post-quantum handshake to this libp2p connection: both peer IDs, in order.
 fn binding(a: &PeerId, b: &PeerId) -> [u8; 32] {
     let (lo, hi) = if a.to_bytes() < b.to_bytes() { (a, b) } else { (b, a) };
@@ -238,14 +315,24 @@ struct PeerState {
     /// A handshake is running (either direction).
     opening: bool,
     channel: Option<(Channel, bool)>, // (channel, opened by us)
-    /// Our LAN addresses went to this peer over the relay.
-    lan_sent: bool,
+    /// Our direct addresses as last sent to this peer over the relay.
+    sent: Vec<String>,
+    /// The peer's direct addresses, and how many rounds of dialling them are done.
+    theirs: Vec<Multiaddr>,
+    rounds: u8,
+    /// Hole punch attempts that failed, and relayed links dropped to try again.
+    punch_failed: bool,
+    punch_rounds: u8,
+    /// How the peer's router treats ports, if it told us.
+    their_nat: Option<Nat>,
+    /// "Both routers change ports" is logged once per peer.
+    both_symmetric_logged: bool,
 }
 
 enum Internal {
     Inbound(PeerId, libp2p::Stream),
     Done { peer: PeerId, outbound: bool, result: Result<channel::Ready<tokio_util::compat::Compat<libp2p::Stream>>> },
-    Lan(PeerId, Vec<Multiaddr>),
+    Lan(PeerId, Vec<Multiaddr>, Option<Nat>),
 }
 
 /// Starts the network task. New PQ channels arrive on the returned receiver.
@@ -260,6 +347,7 @@ pub async fn start(cfg: NetConfig, me: Me) -> Result<(mpsc::UnboundedSender<Comm
     let local = key.public().to_peer_id();
     let swarm = SwarmBuilder::with_existing_identity(key)
         .with_tokio()
+        .with_tcp(tcp::Config::default().nodelay(true), noise::Config::new, yamux::Config::default)?
         .with_quic();
     // Android has no /etc/resolv.conf, so the phone asks Cloudflare's resolver directly. DNS is
     // only used here to look up the public bootstrap peers.
@@ -286,12 +374,20 @@ pub async fn start(cfg: NetConfig, me: Me) -> Result<(mpsc::UnboundedSender<Comm
             relay_client,
             dcutr: dcutr::Behaviour::new(k.public().to_peer_id()),
             stream: libp2p_stream::Behaviour::new(),
+            upnp: upnp::tokio::Behaviour::default(),
         })?
         .with_swarm_config(|c| c.with_idle_connection_timeout(Duration::from_secs(90)))
         .build();
 
+    let mut main_quic = None;
     if !FOLLOW_INTERFACES {
-        swarm.listen_on(format!("/ip4/0.0.0.0/udp/{}/quic-v1", cfg.port).parse()?).context("listen")?;
+        main_quic = Some(swarm.listen_on(format!("/ip4/0.0.0.0/udp/{}/quic-v1", cfg.port).parse()?).context("listen")?);
+        // IPv6 and TCP are extra ways in; a machine without them still works.
+        for extra in [format!("/ip6/::/udp/{}/quic-v1", cfg.port), format!("/ip4/0.0.0.0/tcp/{}", cfg.port), format!("/ip6/::/tcp/{}", cfg.port)] {
+            if let Err(e) = swarm.listen_on(extra.parse()?) {
+                (cfg.log)(format!("network: cannot listen on {extra}: {e}"));
+            }
+        }
     }
     let mut control = swarm.behaviour().stream.new_control();
     let mut incoming = control.accept(CALL_PROTOCOL).expect("one listener");
@@ -318,8 +414,9 @@ pub async fn start(cfg: NetConfig, me: Me) -> Result<(mpsc::UnboundedSender<Comm
                     return;
                 }
                 let list: Vec<String> = serde_json::from_slice(&buf).unwrap_or_default();
-                let addrs: Vec<Multiaddr> = list.iter().filter_map(|a| a.parse().ok()).filter(is_lan).take(8).collect();
-                let _ = it.send(Internal::Lan(peer, addrs));
+                let addrs: Vec<Multiaddr> = list.iter().filter_map(|a| a.parse().ok()).filter(is_direct_candidate).take(16).collect();
+                let nat = list.iter().find_map(|a| Nat::parse(a));
+                let _ = it.send(Internal::Lan(peer, addrs, nat));
             });
         }
     });
@@ -330,7 +427,14 @@ pub async fn start(cfg: NetConfig, me: Me) -> Result<(mpsc::UnboundedSender<Comm
         relays: HashMap::new(), relays_tried: HashSet::new(), announce_soon: false, int_tx, new_tx,
         port: cfg.port, interfaces: HashMap::new(),
         reach: cfg.reach, symmetric_nat: cfg.symmetric_nat, seen_from_outside: HashMap::new(), dial_errors_logged: HashSet::new(),
+        mapped: HashSet::new(), joined: HashMap::new(), look_again: HashSet::new(),
+        main_quic, main_quic_port: None, punch_listeners: HashSet::new(), punch_ports: Vec::new(),
+        pretend: std::env::var("PALMWIRE_PRETEND_NAT").ok(),
+        seen_by: HashSet::new(),
     };
+    if net.pretend.as_deref() == Some("symmetric") {
+        net.open_punch_sockets();
+    }
     net.follow_interfaces();
     if public {
         (net.log)("network: public libp2p DHT".into());
@@ -373,6 +477,23 @@ struct Net {
     seen_from_outside: HashMap<Ipv4Addr, HashSet<u16>>,
     /// Each distinct dial error is logged once (stale DHT records repeat them many times).
     dial_errors_logged: HashSet<String>,
+    /// Ports the router opened for us (UPnP / NAT-PMP). Handed to peers over the relay, never
+    /// published in the DHT.
+    mapped: HashSet<Multiaddr>,
+    /// When we started looking for each topic, and searches that found nobody (asked again soon).
+    joined: HashMap<Topic, Instant>,
+    look_again: HashSet<Topic>,
+    /// The main IPv4 QUIC listener and its port: probes go out from its socket.
+    main_quic: Option<ListenerId>,
+    main_quic_port: Option<u16>,
+    /// Extra sockets for the punch, opened once this network is seen to change ports.
+    punch_listeners: HashSet<ListenerId>,
+    punch_ports: Vec<u16>,
+    /// Test switch PALMWIRE_PRETEND_NAT=cone|symmetric: claim that router type, using LAN
+    /// addresses, so the punch can be tried on one network.
+    pretend: Option<String>,
+    /// Outside peers that told us where they see our QUIC socket.
+    seen_by: HashSet<PeerId>,
 }
 
 impl Net {
@@ -426,13 +547,15 @@ impl Net {
             return;
         }
         let (Some(ip), Some(port)) = (ip4_of(addr), addr.iter().find_map(|p| if let Protocol::Udp(port) = p { Some(port) } else { None })) else { return };
+        self.seen_by.insert(by);
         let ports = self.seen_from_outside.entry(ip).or_default();
         if !ports.insert(port) {
             return;
         }
         (self.log)(format!("network: {by} sees us at {ip}:{port}"));
         if ports.len() == 2 && !self.symmetric_nat.swap(true, std::sync::atomic::Ordering::Relaxed) {
-            (self.log)("network: this network gives us a new port for each peer (symmetric NAT); direct connections to people on other networks will likely fail".into());
+            (self.log)("network: this network gives us a new port for each peer (symmetric NAT); opening extra sockets to punch through it".into());
+            self.open_punch_sockets();
         }
     }
 
@@ -456,6 +579,7 @@ impl Net {
         let mut reboot = tokio::time::interval(Duration::from_secs(60));
         let mut soon = tokio::time::interval(Duration::from_secs(5));
         let mut interfaces = tokio::time::interval(Duration::from_secs(5));
+        let mut retry = tokio::time::interval(RETRY_EVERY);
         reboot.tick().await;
         loop {
             tokio::select! {
@@ -465,6 +589,7 @@ impl Net {
                     Some(Command::Join { topic, server, client }) => {
                         if server && self.serving.insert(topic) { self.provide(topic); }
                         if client && self.looking.insert(topic) {
+                            self.joined.insert(topic, Instant::now());
                             self.reach.write().unwrap().entry(topic).or_default();
                             self.look(topic);
                         }
@@ -475,6 +600,8 @@ impl Net {
                             self.swarm.behaviour_mut().kad.stop_providing(&key);
                         }
                         self.looking.remove(&topic);
+                        self.joined.remove(&topic);
+                        self.look_again.remove(&topic);
                         self.reach.write().unwrap().remove(&topic);
                         for set in self.wanted.values_mut() { set.remove(&topic); }
                     }
@@ -484,7 +611,11 @@ impl Net {
                 _ = interfaces.tick(), if FOLLOW_INTERFACES => self.follow_interfaces(),
                 _ = soon.tick() => {
                     if std::mem::take(&mut self.announce_soon) { for t in self.serving.clone() { self.provide(t); } }
+                    for t in std::mem::take(&mut self.look_again) {
+                        if self.looking.contains(&t) { self.look(t); }
+                    }
                 }
+                _ = retry.tick() => self.retry_direct(),
                 _ = look.tick() => { for t in self.looking.clone() { self.look(t); } }
                 _ = reboot.tick() => {
                     if self.swarm.connected_peers().count() == 0 { self.connect_bootstrap(); }
@@ -531,21 +662,145 @@ impl Net {
         }
     }
 
-    /// Over the first relayed connection to a peer, tell it our LAN addresses.
+    /// Our direct addresses for a peer on another network (see the module notes).
+    fn our_candidates(&self) -> Vec<String> {
+        // Test switch: act as if the two peers were on different networks (no LAN addresses).
+        let no_lan = std::env::var_os("PALMWIRE_NO_LAN").is_some();
+        let mut out: Vec<Multiaddr> = Vec::new();
+        for a in self.swarm.listeners() {
+            let udp = a.iter().find_map(|p| if let Protocol::Udp(port) = p { Some(port) } else { None });
+            if udp.is_some_and(|p| self.punch_ports.contains(&p)) {
+                continue;
+            }
+            let lan = is_lan(a) || (a.iter().any(|p| matches!(p, Protocol::Tcp(_))) && ip4_of(a).is_some_and(|ip| ip.is_private() || ip.is_loopback()));
+            let v6 = ip6_of(a).is_some_and(|ip| is_global6(&ip));
+            if (lan && !no_lan) || v6 {
+                out.push(a.clone());
+            }
+        }
+        out.extend(self.mapped.iter().cloned());
+        // Where others see our QUIC socket. Only useful when the router keeps one port for all.
+        if !self.symmetric_nat.load(std::sync::atomic::Ordering::Relaxed) {
+            for (ip, ports) in &self.seen_from_outside {
+                for port in ports {
+                    out.push(Multiaddr::empty().with(Protocol::Ip4(*ip)).with(Protocol::Udp(*port)).with(Protocol::QuicV1));
+                }
+            }
+        }
+        let mut seen = HashSet::new();
+        let mut list: Vec<String> = out.into_iter().filter(is_direct_candidate).map(|a| a.to_string()).filter(|a| seen.insert(a.clone())).take(16).collect();
+        if let Some(nat) = self.our_nat() {
+            list.push(nat.text());
+        }
+        list
+    }
+
+    /// True until two outside peers agree on our public port (or disagree, which means
+    /// symmetric). While unsure we take both parts of the punch: neither hurts.
+    fn nat_unsure(&self) -> bool {
+        if self.pretend.is_some() || self.we_are_symmetric() {
+            return false;
+        }
+        self.seen_by.len() < 2
+    }
+
+    fn we_are_symmetric(&self) -> bool {
+        match self.pretend.as_deref() {
+            Some("symmetric") => true,
+            Some(_) => false,
+            None => self.symmetric_nat.load(std::sync::atomic::Ordering::Relaxed),
+        }
+    }
+
+    /// How our router treats ports, once other peers have told us where they see us.
+    fn our_nat(&self) -> Option<Nat> {
+        if let Some(p) = self.pretend.as_deref() {
+            // Lab only: our LAN address stands in for the public one.
+            let port = self.main_quic_port?;
+            let lan = self.swarm.listeners().filter_map(ip4_of).find(|ip| ip.is_private())?;
+            return Some(if p == "symmetric" { Nat::Symmetric(lan) } else { Nat::Cone(std::net::SocketAddrV4::new(lan, port)) });
+        }
+        if FOLLOW_INTERFACES {
+            return None;
+        }
+        let (ip, ports) = self.seen_from_outside.iter().next()?;
+        if self.we_are_symmetric() {
+            return Some(Nat::Symmetric(*ip));
+        }
+        (ports.len() == 1).then(|| Nat::Cone(std::net::SocketAddrV4::new(*ip, *ports.iter().next().unwrap())))
+    }
+
+    fn open_punch_sockets(&mut self) {
+        if FOLLOW_INTERFACES || !self.punch_listeners.is_empty() {
+            return;
+        }
+        for _ in 0..PUNCH_SOCKETS {
+            match self.swarm.listen_on("/ip4/0.0.0.0/udp/0/quic-v1".parse().unwrap()) {
+                Ok(id) => { self.punch_listeners.insert(id); }
+                Err(e) => { (self.log)(format!("network: cannot open a punch socket: {e}")); break; }
+            }
+        }
+    }
+
+    /// The punch for one router that changes ports (see `PUNCH_SOCKETS`). Runs once a round.
+    fn punch(&mut self, peer: PeerId) {
+        let Some(theirs) = self.peers.get(&peer).and_then(|s| s.their_nat) else { return };
+        let unsure = self.nat_unsure();
+        let we_symmetric = self.we_are_symmetric();
+        if unsure && matches!(theirs, Nat::Cone(_)) {
+            // The sockets open now; their ports arrive by the next round.
+            self.open_punch_sockets();
+        }
+        match theirs {
+            Nat::Cone(addr) if we_symmetric || unsure => {
+                if self.punch_ports.is_empty() {
+                    return;
+                }
+                let target = std::net::SocketAddr::V4(addr);
+                libp2p_quic::punch::dial_from(target, self.punch_ports.clone());
+                let ma = Multiaddr::empty().with(Protocol::Ip4(*addr.ip())).with(Protocol::Udp(addr.port())).with(Protocol::QuicV1);
+                for _ in 0..self.punch_ports.len() {
+                    let _ = self.swarm.dial(DialOpts::peer_id(peer).addresses(vec![ma.clone()]).condition(PeerCondition::Always).build());
+                }
+                (self.log)(format!("network: punching to {peer} at {addr} from {} sockets", self.punch_ports.len()));
+            }
+            Nat::Symmetric(ip) if !we_symmetric => {
+                let Some(port) = self.main_quic_port else { return };
+                let Some(socket) = libp2p_quic::punch::socket(std::net::SocketAddr::from(([0, 0, 0, 0], port))) else {
+                    (self.log)(format!("network: no socket on port {port} to probe from"));
+                    return;
+                };
+                (self.log)(format!("network: probing {PROBES_PER_ROUND} ports of {ip} for {peer}"));
+                tokio::spawn(async move {
+                    for i in 0..PROBES_PER_ROUND {
+                        // One byte: QUIC on the other side drops it, the routers on the way remember it.
+                        let _ = socket.send_to(&[0u8], (ip, random_port()));
+                        if i % 25 == 24 {
+                            tokio::time::sleep(Duration::from_millis(15)).await;
+                        }
+                    }
+                });
+            }
+            Nat::Symmetric(_) if we_symmetric && !unsure => {
+                let state = self.peers.get_mut(&peer).unwrap();
+                if !std::mem::replace(&mut state.both_symmetric_logged, true) {
+                    (self.log)(format!("network: {peer} and we are both behind routers that change ports; no direct path"));
+                }
+                self.set_reach(&peer, Reach::BothSymmetric);
+            }
+            _ => {}
+        }
+    }
+
+    /// Over a relayed connection, tell the peer our direct addresses (again when they change).
     fn send_lan(&mut self, peer: PeerId) {
+        let addrs = self.our_candidates();
         let state = self.peers.entry(peer).or_default();
-        if state.lan_sent {
+        if addrs.is_empty() || state.sent == addrs {
             return;
         }
-        state.lan_sent = true;
-        // Test switch: act as if the two peers were on different networks.
-        if std::env::var_os("PALMWIRE_NO_LAN").is_some() {
-            return;
-        }
-        let addrs: Vec<String> = self.swarm.listeners().filter(|a| is_lan(a)).map(|a| a.to_string()).collect();
-        if addrs.is_empty() {
-            return;
-        }
+        state.sent = addrs.clone();
+        (self.log)(format!("network: sent {peer} {} direct address(es) over the relay", addrs.len()));
         let mut control = self.swarm.behaviour().stream.new_control();
         tokio::spawn(async move {
             let _ = tokio::time::timeout(Duration::from_secs(10), async move {
@@ -557,12 +812,64 @@ impl Net {
         });
     }
 
+    fn relayed_only(&self, peer: &PeerId) -> bool {
+        self.peers.get(peer).is_some_and(|s| s.direct.is_empty() && !s.relayed.is_empty())
+    }
+
+    fn dial_theirs(&mut self, peer: PeerId) {
+        let Some(state) = self.peers.get_mut(&peer) else { return };
+        if (state.theirs.is_empty() && state.their_nat.is_none()) || state.rounds >= DIRECT_ROUNDS {
+            return;
+        }
+        state.rounds += 1;
+        let addrs = state.theirs.clone();
+        if !addrs.is_empty() {
+            let _ = self.swarm.dial(DialOpts::peer_id(peer).addresses(addrs).condition(PeerCondition::Always).build());
+        }
+        self.punch(peer);
+    }
+
+    /// Every few seconds while a peer is reachable through a relay only: send our addresses if
+    /// they changed, dial theirs again, and after a failed hole punch drop the relayed link so
+    /// the next search makes a new one (and DCUtR punches again).
+    fn retry_direct(&mut self) {
+        let peers: Vec<PeerId> = self.peers.keys().copied().filter(|p| self.relayed_only(p)).collect();
+        for peer in peers {
+            self.send_lan(peer);
+            self.dial_theirs(peer);
+            let wanted = self.wanted_peer(&peer);
+            let state = self.peers.get_mut(&peer).unwrap();
+            let out_of_direct = (state.theirs.is_empty() && state.their_nat.is_none()) || state.rounds >= DIRECT_ROUNDS;
+            if wanted && state.punch_failed && out_of_direct && state.punch_rounds < PUNCH_ROUNDS {
+                state.punch_rounds += 1;
+                state.punch_failed = false;
+                state.rounds = 0;
+                (self.log)(format!("network: trying the hole punch to {peer} again ({} of {PUNCH_ROUNDS})", state.punch_rounds));
+                for id in state.relayed.iter().copied().collect::<Vec<_>>() {
+                    self.swarm.close_connection(id);
+                }
+            }
+        }
+    }
+
     fn on_swarm(&mut self, event: SwarmEvent<BehaviourEvent>) {
         match event {
-            SwarmEvent::NewListenAddr { address, .. } => {
+            SwarmEvent::NewListenAddr { listener_id, address } => {
+                let udp = address.iter().find_map(|p| if let Protocol::Udp(port) = p { Some(port) } else { None });
+                if let Some(port) = udp {
+                    if self.punch_listeners.contains(&listener_id) {
+                        if !self.punch_ports.contains(&port) {
+                            self.punch_ports.push(port);
+                        }
+                        return;
+                    }
+                    if Some(listener_id) == self.main_quic {
+                        self.main_quic_port = Some(port);
+                    }
+                }
                 // Providers are found at the addresses they publish. On the public network that
                 // is the relay reservation only; LAN addresses stay off the DHT.
-                let unspecified = address.iter().any(|p| matches!(p, Protocol::Ip4(ip) if ip.is_unspecified()));
+                let unspecified = ip_of(&address).is_some_and(|ip| ip.is_unspecified());
                 let publish = if self.public { is_relayed(&address) } else { !unspecified };
                 if publish {
                     self.swarm.add_external_address(address);
@@ -616,7 +923,8 @@ impl Net {
                     state.direct.remove(&connection_id);
                     state.relayed.remove(&connection_id);
                     if state.relayed.is_empty() && state.direct.is_empty() {
-                        state.lan_sent = false;
+                        state.sent.clear();
+                        state.rounds = 0;
                     }
                     self.maybe_open(peer_id);
                 }
@@ -636,6 +944,21 @@ impl Net {
                 self.seen_at(peer_id, &info.observed_addr);
                 self.maybe_reserve(peer_id, &info.protocols);
             }
+            SwarmEvent::Behaviour(BehaviourEvent::Upnp(e)) => match e {
+                upnp::Event::NewExternalAddr(addr) => {
+                    (self.log)(format!("network: the router opened a port for us at {addr}"));
+                    // Kept for peers we talk to; the public DHT only ever gets relay addresses.
+                    if self.public {
+                        self.swarm.remove_external_address(&addr);
+                    }
+                    self.mapped.insert(addr);
+                }
+                upnp::Event::ExpiredExternalAddr(addr) => {
+                    self.mapped.remove(&addr);
+                }
+                upnp::Event::GatewayNotFound => (self.log)("network: no UPnP router found".into()),
+                upnp::Event::NonRoutableGateway => (self.log)("network: the UPnP router is itself behind another router".into()),
+            },
             SwarmEvent::Behaviour(BehaviourEvent::RelayClient(relay::client::Event::ReservationReqAccepted { relay_peer_id, renewal: false, .. })) => {
                 if self.public {
                     (self.log)(format!("network: relay reservation at {relay_peer_id}"));
@@ -674,8 +997,13 @@ impl Net {
                         }
                         if step.last {
                             self.queries.remove(&id);
-                            if let Some(r) = self.reach.write().unwrap().get_mut(&t) {
+                            let mut map = self.reach.write().unwrap();
+                            if let Some(r) = map.get_mut(&t) {
                                 r.searched = true;
+                                let early = self.joined.get(&t).is_some_and(|at| at.elapsed() < FAST_LOOK_FOR);
+                                if r.peers.is_empty() && early {
+                                    self.look_again.insert(t);
+                                }
                             }
                         }
                     }
@@ -692,6 +1020,7 @@ impl Net {
                         src = inner.source();
                     }
                     (self.log)(format!("network: hole punch to {} failed: {why}", e.remote_peer_id));
+                    self.peers.entry(e.remote_peer_id).or_default().punch_failed = true;
                     self.set_reach(&e.remote_peer_id, Reach::PunchFailed(why));
                 }
             },
@@ -726,11 +1055,18 @@ impl Net {
 
     fn on_internal(&mut self, msg: Internal) {
         match msg {
-            Internal::Lan(peer, addrs) => {
-                // Only while the peer is reachable through a relay alone, and only LAN addresses.
-                let relayed_only = self.peers.get(&peer).is_some_and(|s| s.direct.is_empty() && !s.relayed.is_empty());
-                if relayed_only && !addrs.is_empty() {
-                    let _ = self.swarm.dial(DialOpts::peer_id(peer).addresses(addrs).condition(PeerCondition::Always).build());
+            Internal::Lan(peer, addrs, nat) => {
+                // Only while the peer is reachable through a relay alone. Both sides dial at
+                // once, which is what opens the way through most routers.
+                if self.relayed_only(&peer) && (!addrs.is_empty() || nat.is_some()) {
+                    let kind = nat.map(|n| n.text()).unwrap_or_else(|| "router type unknown".into());
+                    (self.log)(format!("network: {peer} sent {} direct address(es), {kind}, dialling them", addrs.len()));
+                    let state = self.peers.entry(peer).or_default();
+                    state.theirs = addrs;
+                    state.their_nat = nat;
+                    state.rounds = 0;
+                    self.send_lan(peer);
+                    self.dial_theirs(peer);
                 }
             }
             Internal::Inbound(peer, stream) => {

@@ -41,8 +41,9 @@ tokio-util = { version = "0.7", features = ["compat"] }
 futures = "0.3"
 axum = { version = "0.8", features = ["ws"] }
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
-libp2p = { version = "0.56", features = ["tokio", "quic", "kad", "identify", "ping", "relay", "dcutr", "mdns", "macros", "ed25519", "rsa", "ecdsa", "secp256k1", "dns", "noise", "yamux"] }
+libp2p = { version = "0.56", features = ["tokio", "quic", "tcp", "upnp", "kad", "identify", "ping", "relay", "dcutr", "mdns", "macros", "ed25519", "rsa", "ecdsa", "secp256k1", "dns", "noise", "yamux"] }
 libp2p-stream = "0.4.0-alpha"
+libp2p-quic = "0.13.1"
 whisper-rs = { version = "0.16", optional = true }
 hound = "3"
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
@@ -58,3 +59,7 @@ tokio-tungstenite = "0.27"
 [profile.dev.package.whisper-rs-sys]
 opt-level = 3
 debug = false
+
+# libp2p-quic with two hole punching hooks (see its README).
+[patch.crates-io]
+libp2p-quic = { path = "patched/libp2p-quic" }

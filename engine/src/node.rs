@@ -1724,6 +1724,7 @@ impl Inner {
             net::Reach::Relayed => "Found them. Trying to open a direct connection between your two networks.".into(),
             net::Reach::PunchFailed(_) => format!("Found them, but your two networks would not allow a direct connection, and calls never go through a relay.{nat}"),
             net::Reach::DialFailed(why) => format!("Found them, but could not connect: {why}"),
+            net::Reach::BothSymmetric => "Found them, but both your networks change ports for every connection, so no direct link is possible between them. One of you can switch network, for example to a phone hotspot.".into(),
             net::Reach::Connected => return None,
         })
     }
