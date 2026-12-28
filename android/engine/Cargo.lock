@@ -2423,7 +2423,7 @@ dependencies = [
 
 [[package]]
 name = "palmwire-android"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "jni",
  "palmwire-engine",

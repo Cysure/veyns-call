@@ -3791,7 +3791,7 @@ dependencies = [
 
 [[package]]
 name = "palmwire"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "palmwire-engine",
  "tauri",
@@ -3814,6 +3814,7 @@ dependencies = [
  "hmac",
  "hound",
  "indexmap",
+ "libc",
  "libp2p",
  "libp2p-stream",
  "ml-dsa",
