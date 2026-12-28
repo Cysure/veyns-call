@@ -124,6 +124,18 @@
           <p class="err" id="invite-error"></p>
         </section>
 
+        <section class="card av">
+          <div class="card-head"><h3>Mic and camera</h3></div>
+          <p class="mute small">Pick what Palmwire uses in calls, and check that both work before you call.</p>
+          <video id="av-check-video" class="av-self" playsinline autoplay muted hidden></video>
+          <div class="av-row"><span class="av-label">Microphone</span><select data-dev="audioinput" aria-label="Microphone"></select></div>
+          <div class="av-row"><span class="av-label">Level</span><span class="mic-meter"><i></i></span></div>
+          <div class="av-row"><span class="av-label">Camera</span><select data-dev="videoinput" aria-label="Camera"></select></div>
+          <p class="av-problem err" hidden></p>
+          <p class="mute small av-using"></p>
+          <div class="row"><button class="btn ghost small" id="av-check" type="button">Check mic and camera</button><button class="btn ghost small" data-av="mute" type="button" disabled>Mute</button></div>
+        </section>
+
         <section class="card recs">
           <div class="card-head"><h3>Recordings</h3><button class="link small" id="recs-folder" type="button">Open folder</button></div>
           <p class="mute small">Recorded only when both people agree, and transcribed only when both agree to that too. Audio and transcripts stay on this computer: nothing is sent to Palmwire, Veyns or anyone else.</p>
@@ -191,6 +203,18 @@
       <div class="call-proofs" id="call-proofs"></div>
       <div class="vbanner" id="vbanner" hidden role="status" aria-live="polite"><span class="vb-ic" id="vbanner-ic"></span><span id="vbanner-text"></span></div>
       <button class="btn primary hear" id="hear" type="button" hidden>Tap to hear them</button>
+      <p class="av-problem" id="call-av-problem" hidden></p>
+      <div class="av-menu" id="av-menu" hidden>
+        <label>Microphone <select data-dev="audioinput"></select></label>
+        <label>Camera <select data-dev="videoinput"></select></label>
+        <p class="mute small av-using"></p>
+      </div>
+      <div class="av-bar" id="av-bar" hidden>
+        <span class="mic-meter" title="Your microphone level"><i></i></span>
+        <button class="btn ghost small" data-av="mute" type="button">Mute</button>
+        <button class="btn ghost small" data-av="cam" type="button">Camera off</button>
+        <button class="btn ghost small" data-av="devices" type="button">Devices</button>
+      </div>
       <div class="call-bar">
         <button class="btn primary" id="call-answer" type="button" hidden>Answer with palm</button>
         <button class="btn ghost" id="call-presence" type="button" hidden title="Ask them to scan their palm again">Verify it's them</button>

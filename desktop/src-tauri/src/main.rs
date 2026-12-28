@@ -7,7 +7,7 @@ use std::fs;
 use std::net::TcpStream;
 use std::path::{Path, PathBuf};
 use std::io::Write;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::thread;
 use std::time::{Duration, SystemTime};
@@ -20,6 +20,16 @@ fn port() -> u16 {
 }
 
 static MESSAGE: AtomicUsize = AtomicUsize::new(0);
+
+/// True while the main window shows the engine's own page. WebView2 asks before a page may use
+/// the mic or camera, and an answer of "no" (or a prompt closed by mistake) is remembered, which
+/// left calls with no sound. The engine page is ours, so it gets them without asking; any other
+/// page keeps the normal prompt.
+static ON_ENGINE_PAGE: AtomicBool = AtomicBool::new(false);
+
+fn is_engine_page(url: &Url) -> bool {
+    matches!(url.host_str(), Some("localhost") | Some("127.0.0.1")) && url.port() == Some(port())
+}
 
 /// Stops the engine when the app exits.
 struct Engine(Mutex<Option<tokio::sync::oneshot::Sender<()>>>);
@@ -198,6 +208,20 @@ fn start_engine(app: &tauri::AppHandle) -> Result<tokio::sync::oneshot::Sender<(
 fn main() {
     tauri::Builder::default()
         .manage(Engine(Mutex::new(None)))
+        .on_page_load(|webview, payload| {
+            if webview.label() == "main" {
+                ON_ENGINE_PAGE.store(is_engine_page(payload.url()), Ordering::SeqCst);
+            }
+        })
+        .on_permission_request(|webview, kind| {
+            use tauri::webview::{PermissionKind, PermissionResponse};
+            let media = matches!(kind, PermissionKind::Microphone | PermissionKind::Camera);
+            if media && webview.label() == "main" && ON_ENGINE_PAGE.load(Ordering::SeqCst) {
+                PermissionResponse::Allow
+            } else {
+                PermissionResponse::Default
+            }
+        })
         .setup(|app| {
             let win = app.get_webview_window("main").expect("main window");
             if std::env::var_os("PALMWIRE_DEVTOOLS").is_some() {

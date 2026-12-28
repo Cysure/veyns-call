@@ -132,6 +132,8 @@ function renderCall(prev) {
   const live = c.state === 'live';
   $('call').className = `call ${live ? 'live' : ''} ${live && c.video ? 'has-video' : ''}`;
   $('local').hidden = !(live && c.video);
+  $('av-bar').hidden = !live;
+  if (!live) $('av-menu').hidden = true;
   $('call-state').textContent = live ? `Live · ${c.video ? 'video' : 'voice'}` : c.state === 'ended' ? `Call ended · ${c.endReason}` : CALL_TEXT[c.direction][c.state];
   $('call-answer').hidden = !(c.direction === 'in' && c.state === 'incoming');
   $('call-presence').hidden = !live;
@@ -208,45 +210,268 @@ function renderVerified(c, prev, live) {
   else if (same && (prev.presence || prev.askedMe) && !$('vbanner').classList.contains('ok')) $('vbanner').hidden = true;
 }
 
+/* ------------------------------------------- my microphone and camera */
+
+// One capture for the whole page, shared by the call and the check on the home screen. The
+// stream that goes out never changes its tracks (MediaRecorder stops if it does): sound runs
+// through WebAudio, so mute and a new microphone only change what feeds it, and the picture
+// is drawn onto a canvas, so camera off and a new camera only change what is drawn. Mic and
+// camera are asked for one at a time, so one failing never takes the other down, and the
+// reason a device failed is shown in words instead of being covered up.
+const av = (() => {
+  const users = new Set();
+  let ac = null, gain = null, analyser = null, dest = null, micSrc = null, micStream = null;
+  let camStream = null, camVideo = null, canvas = null, g = null, drawTimer = null, meterTimer = null;
+  let out = null, wantVideo = false;
+  const st = { muted: false, camOff: localStorage.getItem('pw-cam-off') === '1', micErr: '', camErr: '', level: 0, micName: '', camName: '' };
+  const pref = kind => localStorage.getItem(`pw-dev-${kind}`) || '';
+
+  const why = (e, what) => {
+    const n = e?.name || '';
+    if (n === 'NotAllowedError' || n === 'SecurityError') return `${what} blocked. Allow Palmwire to use it in your system's privacy settings, then try again.`;
+    if (n === 'NotFoundError' || n === 'OverconstrainedError') return `No ${what.toLowerCase()} found.`;
+    if (n === 'NotReadableError' || n === 'AbortError') return `${what} is in use by another app, or did not start. Close other apps that use it and try again.`;
+    return `${what} did not start: ${e?.message || n || 'unknown error'}`;
+  };
+
+  async function grab(kind, constraints) {
+    const id = pref(kind);
+    const ask = id ? { ...constraints, deviceId: { exact: id } } : constraints;
+    const key = kind === 'audioinput' ? 'audio' : 'video';
+    try {
+      return await navigator.mediaDevices.getUserMedia({ [key]: ask });
+    } catch (e) {
+      // The saved device may be unplugged: try the default before giving up.
+      if (id && (e.name === 'OverconstrainedError' || e.name === 'NotFoundError')) {
+        return navigator.mediaDevices.getUserMedia({ [key]: constraints });
+      }
+      throw e;
+    }
+  }
+
+  async function openMic() {
+    micStream?.getTracks().forEach(t => t.stop());
+    micSrc?.disconnect();
+    micStream = micSrc = null;
+    try {
+      micStream = await grab('audioinput', { echoCancellation: true, noiseSuppression: true, autoGainControl: true });
+      const track = micStream.getAudioTracks()[0];
+      st.micName = track?.label || '';
+      st.micErr = '';
+      track?.addEventListener('ended', () => { st.micErr = 'Microphone stopped (unplugged?). Pick another one.'; render(); });
+      micSrc = ac.createMediaStreamSource(micStream);
+      micSrc.connect(gain);
+      micSrc.connect(analyser);
+    } catch (e) {
+      st.micErr = why(e, 'Microphone');
+      st.micName = '';
+    }
+  }
+
+  async function openCam() {
+    camStream?.getTracks().forEach(t => t.stop());
+    camStream = null;
+    if (camVideo) camVideo.srcObject = null;
+    if (st.camOff) { st.camErr = ''; return; }
+    try {
+      camStream = await grab('videoinput', { width: { ideal: 640 }, height: { ideal: 480 }, frameRate: { ideal: 24 } });
+      const track = camStream.getVideoTracks()[0];
+      st.camName = track?.label || '';
+      st.camErr = '';
+      track?.addEventListener('ended', () => { st.camErr = 'Camera stopped (unplugged?). Pick another one.'; render(); });
+      camVideo.srcObject = camStream;
+      camVideo.play().catch(() => {});
+      render();
+    } catch (e) {
+      st.camErr = why(e, 'Camera');
+      st.camName = '';
+    }
+  }
+
+  function draw() {
+    const W = canvas.width, H = canvas.height;
+    if (camStream && !st.camOff && camVideo.readyState >= 2 && camVideo.videoWidth) {
+      // Cover the frame, cropping what does not fit.
+      const vw = camVideo.videoWidth, vh = camVideo.videoHeight, k = Math.max(W / vw, H / vh);
+      const dw = vw * k, dh = vh * k;
+      g.drawImage(camVideo, (W - dw) / 2, (H - dh) / 2, dw, dh);
+      return;
+    }
+    const grad = g.createLinearGradient(0, 0, W, H);
+    grad.addColorStop(0, '#1d1840'); grad.addColorStop(1, '#0b2f3d');
+    g.fillStyle = grad; g.fillRect(0, 0, W, H);
+    g.fillStyle = '#fff'; g.textAlign = 'center';
+    g.font = '600 30px system-ui, sans-serif';
+    g.fillText(state?.me?.name || 'Palmwire', W / 2, H / 2 - 10);
+    g.font = '18px system-ui, sans-serif'; g.fillStyle = '#ffffffb0';
+    g.fillText(st.camOff ? 'Camera off' : st.camErr ? 'Camera not working' : 'Starting camera…', W / 2, H / 2 + 26);
+  }
+
+  async function open(who, video) {
+    users.add(who);
+    if (out && (!video || wantVideo)) return out;
+    if (out) closeAll();
+    wantVideo = video;
+    ac = new AudioContext();
+    gain = ac.createGain();
+    gain.gain.value = st.muted ? 0 : 1;
+    analyser = ac.createAnalyser();
+    analyser.fftSize = 512;
+    dest = ac.createMediaStreamDestination();
+    gain.connect(dest);
+    await ac.resume().catch(() => {});
+    await openMic();
+    out = new MediaStream(dest.stream.getAudioTracks());
+    if (video) {
+      camVideo = Object.assign(document.createElement('video'), { muted: true, playsInline: true });
+      canvas = Object.assign(document.createElement('canvas'), { width: 640, height: 480 });
+      g = canvas.getContext('2d');
+      draw();
+      await openCam();
+      // A timer, not animation frames: those stop when the window is in the background.
+      drawTimer = setInterval(draw, 1000 / 24);
+      for (const t of canvas.captureStream(24).getVideoTracks()) out.addTrack(t);
+    }
+    const buf = new Uint8Array(analyser.fftSize);
+    meterTimer = setInterval(() => {
+      if (ac.state === 'suspended') ac.resume().catch(() => {});
+      analyser.getByteTimeDomainData(buf);
+      let peak = 0;
+      for (const v of buf) peak = Math.max(peak, Math.abs(v - 128));
+      st.level = Math.max(peak / 128, st.level * 0.8);
+      meter();
+    }, 60);
+    listDevices();
+    render();
+    return out;
+  }
+
+  function closeAll() {
+    clearInterval(drawTimer); clearInterval(meterTimer);
+    drawTimer = meterTimer = null;
+    micStream?.getTracks().forEach(t => t.stop());
+    camStream?.getTracks().forEach(t => t.stop());
+    out?.getTracks().forEach(t => t.stop());
+    ac?.close().catch(() => {});
+    ac = gain = analyser = dest = micSrc = micStream = camStream = camVideo = canvas = g = out = null;
+    st.level = 0;
+  }
+
+  function close(who) {
+    users.delete(who);
+    if (!users.size) closeAll();
+    render();
+  }
+
+  async function listDevices() {
+    let list = [];
+    try { list = await navigator.mediaDevices.enumerateDevices(); } catch {}
+    for (const sel of document.querySelectorAll('select[data-dev]')) {
+      const kind = sel.dataset.dev;
+      const mine = list.filter(d => d.kind === kind);
+      const chosen = pref(kind);
+      sel.innerHTML = `<option value="">Default</option>` + mine.map((d, i) =>
+        `<option value="${esc(d.deviceId)}">${esc(d.label || `${kind === 'audioinput' ? 'Microphone' : 'Camera'} ${i + 1}`)}</option>`).join('');
+      sel.value = mine.some(d => d.deviceId === chosen) ? chosen : '';
+    }
+  }
+  navigator.mediaDevices?.addEventListener?.('devicechange', listDevices);
+
+  async function pick(kind, id) {
+    localStorage.setItem(`pw-dev-${kind}`, id);
+    for (const sel of document.querySelectorAll(`select[data-dev="${kind}"]`)) sel.value = id;
+    if (!out) return;
+    if (kind === 'audioinput') await openMic(); else if (wantVideo) await openCam();
+    render();
+  }
+
+  function setMuted(m) {
+    st.muted = m;
+    if (gain) gain.gain.value = m ? 0 : 1;
+    render();
+  }
+
+  async function setCamOff(off) {
+    st.camOff = off;
+    localStorage.setItem('pw-cam-off', off ? '1' : '0');
+    if (out && wantVideo) await openCam();
+    render();
+  }
+
+  function meter() {
+    for (const el of document.querySelectorAll('.mic-meter')) {
+      el.style.setProperty('--level', st.muted || st.micErr ? 0 : Math.min(1, st.level * 1.6).toFixed(3));
+      el.classList.toggle('muted', st.muted);
+      el.classList.toggle('dead', Boolean(st.micErr));
+    }
+  }
+
+  function render() {
+    meter();
+    const live = Boolean(out);
+    for (const b of document.querySelectorAll('[data-av="mute"]')) {
+      b.classList.toggle('off', st.muted);
+      b.textContent = st.muted ? 'Unmute' : 'Mute';
+      b.disabled = !live || Boolean(st.micErr);
+    }
+    for (const b of document.querySelectorAll('[data-av="cam"]')) {
+      b.classList.toggle('off', st.camOff);
+      b.textContent = st.camOff ? 'Camera on' : 'Camera off';
+      b.hidden = live && !wantVideo;
+    }
+    const problems = [st.micErr, wantVideo && !st.camOff ? st.camErr : ''].filter(Boolean);
+    for (const el of document.querySelectorAll('.av-problem')) {
+      el.textContent = problems.join(' ');
+      el.hidden = !problems.length;
+    }
+    for (const el of document.querySelectorAll('.av-using')) {
+      const parts = [];
+      if (live) parts.push(st.micErr ? 'No microphone' : `Mic: ${st.micName || 'default'}${st.muted ? ' (muted)' : ''}`);
+      if (live && wantVideo) parts.push(st.camOff ? 'Camera off' : st.camErr ? 'No camera' : `Camera: ${st.camName || 'default'}`);
+      el.textContent = parts.join(' · ');
+    }
+    const camShown = Boolean(camStream) && !st.camOff;
+    for (const v of [$('local'), $('av-check-video')]) v?.classList.toggle('mirror', camShown);
+    const check = $('av-check-video');
+    if (check) {
+      check.srcObject = users.has('check') && wantVideo ? out : null;
+      check.hidden = !(users.has('check') && wantVideo);
+    }
+    if ($('av-check')) $('av-check').textContent = users.has('check') ? 'Stop the check' : 'Check mic and camera';
+  }
+
+  document.addEventListener('click', e => {
+    const b = e.target.closest('[data-av]');
+    if (!b) return;
+    if (b.dataset.av === 'mute') setMuted(!st.muted);
+    if (b.dataset.av === 'cam') setCamOff(!st.camOff);
+    if (b.dataset.av === 'devices') { const m = $('av-menu'); m.hidden = !m.hidden; if (!m.hidden) listDevices(); }
+  });
+  document.addEventListener('change', e => {
+    const sel = e.target.closest('select[data-dev]');
+    if (sel) pick(sel.dataset.dev, sel.value);
+  });
+
+  return { open, close, render, listDevices, get busy() { return users.has('call'); }, get checking() { return users.has('check'); } };
+})();
+
+$('av-check').addEventListener('click', async () => {
+  if (av.checking) return av.close('check');
+  await av.open('check', true);
+  av.render();
+});
+av.listDevices();
+av.render();
+
 /* ------------------------------------------------------------- media */
 
 const media = (() => {
-  let stream = null, recorder = null, ms = null, sb = null, queue = [], current = null, synthetic = null;
+  let stream = null, recorder = null, ms = null, sb = null, queue = [], current = null;
 
   const mimeFor = video => {
     const options = video ? ['video/webm;codecs=vp8,opus', 'video/webm'] : ['audio/webm;codecs=opus', 'audio/webm'];
     return options.find(m => window.MediaRecorder?.isTypeSupported(m) && window.MediaSource?.isTypeSupported(m)) || options[0];
   };
-
-  /** No camera or microphone (or the browser refused): send a labelled test pattern so the call still proves the path. */
-  function testPattern(video, label) {
-    const canvas = Object.assign(document.createElement('canvas'), { width: 480, height: 360 });
-    const g = canvas.getContext('2d');
-    const ac = new AudioContext();
-    const osc = ac.createOscillator();
-    const gain = ac.createGain();
-    gain.gain.value = 0.02;
-    osc.frequency.value = 440;
-    const dest = ac.createMediaStreamDestination();
-    osc.connect(gain).connect(dest);
-    osc.start();
-    let t = 0;
-    const timer = setInterval(() => {
-      t++;
-      const grad = g.createLinearGradient(0, 0, 480, 360);
-      grad.addColorStop(0, '#2a1d7a'); grad.addColorStop(1, '#0a5a7a');
-      g.fillStyle = grad; g.fillRect(0, 0, 480, 360);
-      g.strokeStyle = '#ffffff55'; g.lineWidth = 3;
-      for (let i = 0; i < 5; i++) { g.beginPath(); g.arc(240, 380, 60 + i * 40 + (t % 40), Math.PI * 1.1, Math.PI * 1.9); g.stroke(); }
-      g.fillStyle = '#fff'; g.font = '600 24px system-ui'; g.textAlign = 'center';
-      g.fillText(`${label} · test pattern`, 240, 170);
-      g.font = '14px system-ui'; g.fillText(new Date().toLocaleTimeString(), 240, 200);
-    }, 66);
-    const s = video ? canvas.captureStream(15) : new MediaStream();
-    for (const track of dest.stream.getAudioTracks()) s.addTrack(track);
-    synthetic = () => { clearInterval(timer); osc.stop(); ac.close(); };
-    return s;
-  }
 
   async function start(c) {
     // The node can go live and pass on the other side's first chunks before the state
@@ -257,13 +482,11 @@ const media = (() => {
     current = c;
     queue = early;
     resetRemote(true);
-    try {
-      stream = await navigator.mediaDevices.getUserMedia({ audio: true, video: c.video });
-    } catch {
-      stream = testPattern(c.video, state.me.name);
-    }
+    const all = await av.open('call', c.video);
     if (current !== c) return stop();
-    $('local').srcObject = stream;
+    // A voice call sends sound only, even when the check on the home screen has the camera open.
+    stream = c.video ? all : new MediaStream(all.getAudioTracks());
+    $('local').srcObject = c.video ? stream : null;
     recorder = new MediaRecorder(stream, { mimeType: mimeFor(c.video), videoBitsPerSecond: 900_000, audioBitsPerSecond: 48_000 });
     recorder.ondataavailable = async e => {
       if (e.data.size && ws?.readyState === 1) ws.send(await e.data.arrayBuffer());
@@ -275,10 +498,8 @@ const media = (() => {
     current = null;
     try { recorder?.stop(); } catch {}
     recorder = null;
-    stream?.getTracks().forEach(t => t.stop());
+    av.close('call');
     stream = null;
-    synthetic?.();
-    synthetic = null;
     $('local').srcObject = null;
     $('remote').removeAttribute('src');
     $('remote').load();
